@@ -37,6 +37,8 @@ MONTHS_NL = ("Januari", "Februari", "Maart", "April", "Mei", "Juni",
              "Juli", "Augustus", "September", "Oktober", "November", "December")
 
 RULE_WIDTH = 46
+WEEK_GAP = 3              # between a week's last shift and its hours
+WEEK_W = 12               # "wk 49  32.0u"
 DURATION_RE = re.compile(
     r"^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$"
 )
@@ -273,15 +275,33 @@ def parse_events(text):
 
 
 class Row:
-    """One line of the rendered roster: 'month', 'rule', 'gap', 'blank' or 'shift'."""
+    """One line of the rendered roster: 'month', 'rule', 'gap', 'total', 'blank' or 'shift'.
 
-    __slots__ = ("kind", "text", "shift", "today")
+    A shift row that ends its ISO week carries that week's hours in `week`.
+    """
 
-    def __init__(self, kind, text="", shift=None, today=False):
+    __slots__ = ("kind", "text", "shift", "today", "week")
+
+    def __init__(self, kind, text="", shift=None, today=False, week=""):
         self.kind = kind
         self.text = text
         self.shift = shift
         self.today = today
+        self.week = week
+
+
+def worked_hours(shifts):
+    """Hours of the timed shifts; an all-day entry (leave, a course) has no hours to count."""
+    return sum(s.hours for s in shifts if not s.all_day)
+
+
+def week_hours(shifts):
+    """{(iso year, iso week): hours}, each shift counted in the week it starts in."""
+    weeks = {}
+    for shift in shifts:
+        key = shift.start.isocalendar()[:2]
+        weeks[key] = weeks.get(key, 0.0) + (0.0 if shift.all_day else shift.hours)
+    return weeks
 
 
 def format_shift(shift):
@@ -291,17 +311,27 @@ def format_shift(shift):
             f"{when:<11}{plus}   {shift.hours:>4.1f}u   {shift.code}")
 
 
-def build_rows(shifts, today=None):
-    """Shifts to display rows, grouped by month with runs of free days collapsed."""
-    today = today or date.today()
-    rows, month, previous = [], None, None
+def month_total(shifts):
+    return f"  Totaal: {len(shifts)} dienst{'en' if len(shifts) != 1 else ''} - {worked_hours(shifts):.1f} uur"
 
-    for shift in shifts:
+
+def build_rows(shifts, today=None):
+    """Shifts to display rows, grouped by month with runs of free days collapsed.
+
+    Each month ends with its total, and the last shift of each ISO week carries the week's
+    hours. A week that spans two months is still one week, so its hours come from both.
+    """
+    today = today or date.today()
+    weeks = week_hours(shifts)
+    rows, month, previous, in_month = [], None, None, []
+
+    for index, shift in enumerate(shifts):
         day = shift.start.date()
         if (day.year, day.month) != month:
-            month = (day.year, day.month)
-            if rows:
+            if in_month:
+                rows.append(Row("total", month_total(in_month)))
                 rows.append(Row("blank"))
+            month, in_month = (day.year, day.month), []
             rows.append(Row("month", f"{MONTHS_NL[day.month - 1]} {day.year}"))
             rows.append(Row("rule", "-" * RULE_WIDTH))
             previous = None
@@ -310,9 +340,58 @@ def build_rows(shifts, today=None):
             if free > 0:
                 rows.append(Row("gap", f"  {free} dag{'en' if free > 1 else ''} vrij"))
         previous = day
-        rows.append(Row("shift", format_shift(shift), shift, day == today))
+        in_month.append(shift)
+        key = shift.start.isocalendar()[:2]
+        last_of_week = index + 1 == len(shifts) or shifts[index + 1].start.isocalendar()[:2] != key
+        week = f"wk {key[1]:>2}  {weeks[key]:>4.1f}u" if last_of_week else ""
+        rows.append(Row("shift", format_shift(shift), shift, day == today, week))
 
+    if in_month:
+        rows.append(Row("total", month_total(in_month)))
     return rows
+
+
+def fmt_span(seconds):
+    """'3u 20m', '45m', '2d 4u': how long until something, roughly."""
+    minutes = max(0, int(seconds // 60))
+    if not minutes:
+        return "<1m"
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    if days:
+        return f"{days}d {hours}u" if hours else f"{days}d"
+    if hours:
+        return f"{hours}u {minutes}m" if minutes else f"{hours}u"
+    return f"{minutes}m"
+
+
+def next_shift_line(shifts, now=None):
+    """(text, busy): the shift under way, or the next one, as one line; None if there is none."""
+    now = now or datetime.now().astimezone()
+    for shift in shifts:
+        if shift.all_day:
+            if shift.start.date() <= now.date() < shift.end.date():
+                return f"Vandaag: {shift.code} (hele dag)", True
+            if shift.start.date() > now.date():
+                return next_text(shift, now), False
+            continue
+        if shift.start <= now < shift.end:
+            return f"Nu: {shift.code} tot {shift.end:%H:%M} (nog {fmt_span((shift.end - now).total_seconds())})", True
+        if shift.start > now:
+            return next_text(shift, now), False
+    return None
+
+
+def next_text(shift, now):
+    days = (shift.start.date() - now.date()).days
+    if days == 0:
+        day = "vandaag"
+    elif days == 1:
+        day = "morgen"
+    else:
+        day = f"{DAYS_NL[shift.start.weekday()]} {shift.start:%d-%m}"
+    when = day if shift.all_day else f"{day} {shift.start:%H:%M}"
+    return f"Volgende dienst: {when} {shift.code} (over {fmt_span((shift.start - now).total_seconds())})"
 
 
 def today_index(rows, today=None):
@@ -325,8 +404,7 @@ def today_index(rows, today=None):
 
 
 def summary(shifts):
-    hours = sum(s.hours for s in shifts if not s.all_day)
-    return f"{len(shifts)} diensten - {hours:.1f} uur"
+    return f"{len(shifts)} diensten - {worked_hours(shifts):.1f} uur"
 
 
 def fmt_age(when, now=None):
@@ -373,16 +451,21 @@ def main(stdscr, url, refresh_seconds=REFRESH_SECONDS):
 
         title = "ESS rooster"
         put(0, max(0, (w - len(title)) // 2), title, curses.color_pair(TITLE_PAIR) | curses.A_BOLD)
+        upcoming = next_shift_line(shifts) if shifts else None
+        if upcoming:
+            text, under_way = upcoming
+            put(1, 2, text, curses.color_pair(TODAY_PAIR) | curses.A_BOLD if under_way else curses.A_BOLD)
 
-        body_h = max(1, h - 4)
+        body_h = max(1, h - 5)
         top = max(0, min(top, max(0, len(rows) - body_h)))
 
         if rows:
+            week_x = 2 + RULE_WIDTH + WEEK_GAP
             for i, row in enumerate(rows[top:top + body_h]):
-                y = 2 + i
+                y = 3 + i
                 if row.kind == "month":
                     put(y, 2, row.text, curses.color_pair(TITLE_PAIR) | curses.A_BOLD)
-                elif row.kind in ("rule", "gap"):
+                elif row.kind in ("rule", "gap", "total"):
                     put(y, 2, row.text, curses.color_pair(DIM_PAIR) | curses.A_DIM)
                 elif row.kind == "shift":
                     if row.today:
@@ -394,12 +477,14 @@ def main(stdscr, url, refresh_seconds=REFRESH_SECONDS):
                     if row.today:
                         put(y, 0, ">", curses.color_pair(TODAY_PAIR) | curses.A_BOLD)
                     put(y, 2, row.text, attr)
+                    if row.week and week_x + WEEK_W < w:   # a narrow window drops them
+                        put(y, week_x, row.week, curses.color_pair(DIM_PAIR) | curses.A_DIM)
         elif busy:
-            put(2, 2, "Laden...", curses.color_pair(DIM_PAIR))
+            put(3, 2, "Laden...", curses.color_pair(DIM_PAIR))
         elif error:
-            put(2, 2, error, curses.color_pair(ALERT_PAIR))
+            put(3, 2, error, curses.color_pair(ALERT_PAIR))
         else:
-            put(2, 2, "Geen diensten in de agenda.", curses.color_pair(DIM_PAIR))
+            put(3, 2, "Geen diensten in de agenda.", curses.color_pair(DIM_PAIR))
 
         totals = summary(shifts) if shifts else ""
         if busy:
@@ -489,12 +574,16 @@ def print_once(url, color=True):
         return 0
 
     print(paint("ESS rooster", CYAN + BOLD))
+    upcoming = next_shift_line(shifts)
+    if upcoming:
+        print("  " + paint(upcoming[0], (GREEN if upcoming[1] else "") + BOLD))
+    print()
     for row in build_rows(shifts):
         if row.kind == "blank":
             print()
         elif row.kind == "month":
             print("  " + paint(row.text, CYAN + BOLD))
-        elif row.kind in ("rule", "gap"):
+        elif row.kind in ("rule", "gap", "total"):
             print("  " + paint(row.text, DIM))
         elif row.kind == "shift":
             if row.today:
@@ -503,7 +592,8 @@ def print_once(url, color=True):
                 code = YELLOW
             else:
                 code = ""
-            print(("> " if row.today else "  ") + paint(row.text, code))
+            week = " " * (RULE_WIDTH + WEEK_GAP - len(row.text)) + paint(row.week, DIM) if row.week else ""
+            print(("> " if row.today else "  ") + paint(row.text, code) + week)
     print("\n  " + paint(summary(shifts), DIM))
     return 0
 
