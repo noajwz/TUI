@@ -25,7 +25,7 @@ script runs on its own with `python3`.
 | `election_tui.py` | Every US presidential election since 1788, with the electoral map, results and state-by-state table of each |
 | `git_glance_tui.py` | Recent commits of GitHub repos at a glance — one feed across every repo, 14-day activity per repo, each branch's lead or lag on the default branch, and each commit's message and changed files |
 | `tx_check.py` | Bitcoin, Dogecoin and Ethereum transactions by hash — recognises the coin, a tab for each, and refreshes to follow the confirmations |
-| `bt_battery_tui.py` | Battery levels of connected Bluetooth devices |
+| `bt_battery_tui.py` | Battery levels of this Mac and its Bluetooth devices, including the mice and keyboards System Information leaves out |
 | `disk_usage_tui.py` | What is filling the disk, in the manner of WinDirStat — folders by size, a shaded treemap, file types and the largest files, with reveal in Finder and move to Trash |
 | `usb_speed_tui.py` | Read and write speed of USB drives, sequential and 4K random, with a live graph |
 | `snake_tui.py` | Snake — square cells, a shaded snake, apples plus gold, berries and peppers that don't wait, four modes (classic, wrap, maze, zen), buffered turns, and an autopilot that plays itself |
@@ -49,7 +49,7 @@ script runs on its own with `python3`.
 | `unit_tui.py` | Unit converter you type at — `5 ft 11 in to cm`, `1 cup flour to g`, `8 L/100km to mpg`, `100 usd to eur` — with compound units, arithmetic and a live table of every unit of the kind |
 | `day_tui.py` | Plan the day in time blocks and track it with start/stop timers — plan and actual side by side on one timeline, and a summary of tracked against planned per day, week or month |
 | `text_stats_tui.py` | Lines of code, comments and blanks per programming language, word frequency, and text metrics — readability, line endings, indentation, encodings, TODOs |
-| `pwgen_tui.py` | Password generator with a curses interface |
+| `pwgen_tui.py` | Password and passphrase generator — every chosen kind of character guaranteed, strength in bits, and a copied password wiped from the clipboard after 30 seconds |
 | `typing_tui.py` | Typing speed test — timed or word-count runs, WPM, accuracy, a per-second chart and personal bests |
 | `wordle_tui.py` | Wordle — six tries at a five-letter word, with hard mode and a shareable grid |
 | `minesweeper_tui.py` | Minesweeper — three levels or a custom board, safe first dig, chording, mouse support |
