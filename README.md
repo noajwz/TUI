@@ -51,7 +51,7 @@ script runs on its own with `python3`.
 | `text_stats_tui.py` | Lines of code, comments and blanks per programming language, word frequency, and text metrics — readability, line endings, indentation, encodings, TODOs |
 | `pwgen_tui.py` | Password and passphrase generator — every chosen kind of character guaranteed, strength in bits, and a copied password wiped from the clipboard after 30 seconds |
 | `typing_tui.py` | Typing speed test — timed or word-count runs, WPM, accuracy, a per-second chart and personal bests |
-| `wordle_tui.py` | Wordle — six tries at a five-letter word, with hard mode and a shareable grid |
+| `wordle_tui.py` | Wordle — six tries at a five-letter word, with hard mode, a shareable grid, and statistics and streaks kept between games |
 | `minesweeper_tui.py` | Minesweeper — three levels or a custom board, safe first dig, chording, mouse support |
 | `pokemon_types_tui.py` | Pokémon type calculator — weaknesses of any type pair, move coverage, and the full chart |
 | `tictactoe.py` | Tic-tac-toe, two players or against an unbeatable AI |
