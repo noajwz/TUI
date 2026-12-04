@@ -72,6 +72,14 @@ TAG_NOTES = {
     "audio": "This is an audio programme. Press o to listen in a browser.",
 }
 
+# (name for --sort, label shown in the header); `s` cycles them in this order
+SORTS = [
+    ("bbc", "BBC order"),
+    ("newest", "newest first"),
+    ("oldest", "oldest first"),
+    ("title", "A–Z"),
+]
+
 Story = namedtuple("Story", "title summary link published")
 Line = namedtuple("Line", "text kind block offset")
 
@@ -142,6 +150,17 @@ def parse_feed(data):
         stories.append(Story(title, clean(item.findtext("description")), link,
                              parse_pubdate(item.findtext("pubDate"))))
     return stories
+
+
+def sort_stories(stories, mode):
+    """The feed in another order. Stories without a date go last whichever way round."""
+    if mode == "newest":
+        return sorted(stories, key=lambda s: (s.published is None, -(s.published or 0)))
+    if mode == "oldest":
+        return sorted(stories, key=lambda s: (s.published is None, s.published or 0))
+    if mode == "title":
+        return sorted(stories, key=lambda s: s.title.lstrip("'\"‘“ ").casefold())
+    return list(stories)
 
 
 class Article:
@@ -438,7 +457,8 @@ def tab_start(labels, active, width):
 
 class Feed:
     def __init__(self):
-        self.stories = []
+        self.editorial = []                     # as the BBC lists them
+        self.stories = []                       # the same, in the chosen sort order
         self.fetched = 0.0
         self.tried = 0.0
         self.error = None
@@ -447,9 +467,10 @@ class Feed:
 
 
 class App:
-    def __init__(self, stdscr, section):
+    def __init__(self, stdscr, section, sort=0):
         self.stdscr = stdscr
         self.section = section
+        self.sort = sort                        # index into SORTS, shared by every section
         self.feeds = {}
         self.articles = {}                      # link → Article, refetched after REFRESH_SECONDS
         self.read = set()                       # links opened in this session
@@ -521,9 +542,21 @@ class App:
                 self.message = f"Refresh failed: {err}"
             return
         selected = feed.stories[feed.sel].link if feed.sel < len(feed.stories) else None
-        feed.stories, feed.fetched = stories, now
-        links = [story.link for story in stories]
+        feed.editorial, feed.fetched = stories, now
+        self.apply_sort(feed)
+        links = [story.link for story in feed.stories]
         feed.sel = links.index(selected) if selected in links else 0
+
+    def apply_sort(self, feed):
+        feed.stories = sort_stories(feed.editorial, SORTS[self.sort][0])
+
+    def cycle_sort(self):
+        """A new order starts at its top; every section is re-sorted, fetched or not."""
+        self.sort = (self.sort + 1) % len(SORTS)
+        for feed in self.feeds.values():
+            self.apply_sort(feed)
+            feed.sel = feed.top = 0
+        self.message = f"Sorted: {SORTS[self.sort][1]}"
 
     def tick(self):
         """Refresh the list by itself once it is stale; never while a story is being read."""
@@ -628,7 +661,8 @@ class App:
         height = self.stdscr.getmaxyx()[0]
         feed = self.feed
         now = time.time()
-        right = f"{len(feed.stories)} stories · {datetime.fromtimestamp(feed.fetched):%H:%M} " if feed.fetched else ""
+        order = f"{SORTS[self.sort][1]} · " if self.sort else ""
+        right = f"{len(feed.stories)} stories · {order}{datetime.fromtimestamp(feed.fetched):%H:%M} " if feed.fetched else ""
         self.draw_bar(0, f" BBC News · {SECTIONS[self.section][0]}", right, self.color["bar"])
         self.draw_tabs(1)
 
@@ -674,7 +708,7 @@ class App:
                     self.put(y, meta_x + META_W - 1 - cwidth(meta), meta, curses.A_DIM)
             elif kind == "summary":
                 self.put(y, LEFT_MARGIN, text, curses.A_DIM if story.link in self.read else 0)
-        self.draw_footer("↑↓ move  Enter read  ←→ section  r refresh  o browser  w width  q quit")
+        self.draw_footer("↑↓ move  Enter read  ←→ section  s sort  r refresh  o browser  w width  q quit")
 
     def draw_article(self):
         self.ensure_layout()
@@ -748,6 +782,8 @@ class App:
             self.set_section(key - ord("1"))
         elif key == ord("r"):
             self.load_feed(force=True)
+        elif key == ord("s"):
+            self.cycle_sort()
 
     def key_article(self, key):
         page = max(1, self.page_height() - 2)
@@ -812,38 +848,42 @@ def find_section(text):
     return None
 
 
-def print_once(section):
+def print_once(section, sort=0):
     label, path = SECTIONS[section]
     stories, err = fetch_feed(path)
     if err:
         print(f"Could not fetch {label}: {err}", file=sys.stderr)
         return 1
-    print(f"BBC News · {label}\n")
-    for story in stories:
+    order = f" · {SORTS[sort][1]}" if sort else ""
+    print(f"BBC News · {label}{order}\n")
+    for story in sort_stories(stories, SORTS[sort][0]):
         print(f"{age(story.published):>4}  {story.title}")
         for line in wrap_text(story.summary, 74):
             print(f"      {line}")
     return 0
 
 
-def run(stdscr, section):
-    App(stdscr, section).run()
+def run(stdscr, section, sort):
+    App(stdscr, section, sort).run()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("section", nargs="?", default="world",
                         help="world, africa, asia, europe, latin, middle or us (default: world)")
+    parser.add_argument("--sort", default="bbc", choices=[name for name, _ in SORTS],
+                        help="order of the stories (default: bbc, the BBC's own; s changes it)")
     parser.add_argument("--once", action="store_true", help="print the headlines once and exit")
     args = parser.parse_args()
+    sort = [name for name, _ in SORTS].index(args.sort)
     section = find_section(args.section)
     if section is None:
         parser.error(f"no section called {args.section!r}")
     if args.once:
-        raise SystemExit(print_once(section))
+        raise SystemExit(print_once(section, sort))
     locale.setlocale(locale.LC_ALL, "")
     try:
-        curses.wrapper(run, section)
+        curses.wrapper(run, section, sort)
     except KeyboardInterrupt:
         pass
 

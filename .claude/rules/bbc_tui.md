@@ -28,7 +28,11 @@ story opening in the terminal. The list is `parse_feed()` → `build_rows()`; a 
 - Feeds are refetched after `REFRESH_SECONDS` (the feed's `<ttl>`), and only while the list is on
   screen; the selection follows its story, not its row, because new stories land on top. A failed
   refresh keeps what is on screen. Read stories dim for this session only; nothing is saved.
-- Feed order is the BBC's editorial order, not chronological, and is kept that way.
+- The list opens in the BBC's editorial order, which isn't chronological. `s` cycles `SORTS`
+  (newest, oldest, A–Z) for every section at once; `--sort` picks the starting one and also
+  applies to `--once`. `Feed.editorial` keeps the feed's own order and `Feed.stories` is the
+  sorted view everything else indexes, so `n`/`p` in a story follow the sorted list. A new sort
+  jumps to the top; a refresh keeps the selected story selected, as before.
 
 Testing: run `parse_article()` + `layout()` over every story in the live feeds (about 140 pages,
 go gently) and assert no line is wider than the width and that no `, external` or `BOILERPLATE`
