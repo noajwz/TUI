@@ -7,19 +7,26 @@ refreshes that cache, which is what makes this live rather than a snapshot.
 
 Each limit also says whether you are on pace to run out before it resets, the
 weekly one where its usage went, and while it runs it draws how the session
-limit has climbed since it was opened.
+limit has climbed since it was opened. Which models answered comes from Claude
+Code's own session logs, so it covers Claude Code on this Mac only.
 """
 
 import argparse
 import curses
 import json
+import glob
 import os
+import re
 import sys
 import textwrap
 import time
+from collections import Counter
 from datetime import datetime
 
 CONFIG_PATH = os.path.expanduser("~/.claude.json")
+PROJECTS_DIR = os.path.expanduser("~/.claude/projects")   # Claude Code's session logs
+LOG_DAYS = 8              # logs untouched for longer can't hold a reply from this week
+LOG_SCAN_SECONDS = 10     # how often to look for new lines in them
 REFRESH_SECONDS = 2       # how often to stat the cache file
 STALE_SECONDS = 10 * 60   # Claude Code rewrites them about every 5 minutes while a session is in use
 MESSAGE_SECONDS = 5       # how long the answer to `r` stays in the footer
@@ -407,10 +414,124 @@ class Trend:
         return f"since {since}: {first:.0f}% → {last:.0f}%  ({moved} in {span})"
 
 
+# ---------------------------------------------------------------- models
+
+
+MODEL_RE = re.compile(r"^claude-(?:(\d+)-(\d+)-)?([a-z]+)(?:-(\d+))?(?:-(\d+))?(?:-\d{8})?$")
+
+
+def model_name(model_id):
+    """claude-opus-5-5 → Opus 5.5; claude-3-5-sonnet-20241022 → Sonnet 3.5; anything else as is."""
+    match = MODEL_RE.match(model_id)
+    if not match:
+        return model_id
+    old_major, old_minor, family, major, minor = match.groups()
+    if old_major:                               # the older id puts the version first
+        major, minor = old_major, old_minor
+    version = ".".join(part for part in (major, minor) if part)
+    return f"{family.capitalize()} {version}".strip()
+
+
+def parse_log_time(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+class ModelLog:
+    """Which model wrote each Claude Code reply, read from the session logs as they grow.
+
+    Logs only ever get lines added, so each file is read from where the last look stopped.
+    One reply is logged as several lines (one per part of it) sharing a message id, so replies
+    are counted by id. Subagents keep their own logs, under the session's directory.
+    """
+
+    def __init__(self, root=PROJECTS_DIR):
+        self.root = root
+        self.offsets = {}                       # path → bytes already read
+        self.replies = {}                       # message id → (timestamp, model id)
+        self.checked = 0.0
+
+    def poll(self, force=False):
+        now = time.monotonic()
+        if not force and self.checked and now - self.checked < LOG_SCAN_SECONDS:
+            return
+        self.checked = now
+        oldest = time.time() - LOG_DAYS * 86400
+        for path in glob.glob(os.path.join(self.root, "**", "*.jsonl"), recursive=True):
+            try:
+                if os.path.getmtime(path) >= oldest:
+                    self.read(path)
+            except OSError:
+                continue                        # deleted between the listing and the read
+        self.replies = {k: v for k, v in self.replies.items() if v[0] >= oldest}
+
+    def read(self, path):
+        offset = self.offsets.get(path, 0)
+        if os.path.getsize(path) < offset:
+            offset = 0                          # the file was replaced, not added to
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
+        end = data.rfind(b"\n") + 1             # a half-written last line waits for next time
+        self.offsets[path] = offset + end
+        for line in data[:end].splitlines():
+            if b'"assistant"' not in line:      # most lines aren't replies; skip the JSON work
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            message = entry.get("message") if isinstance(entry, dict) else None
+            if entry.get("type") != "assistant" or not isinstance(message, dict):
+                continue
+            model = message.get("model")
+            stamp = parse_log_time(entry.get("timestamp"))
+            if not model or model.startswith("<") or stamp is None:
+                continue                        # <synthetic> marks replies no model wrote
+            key = message.get("id") or entry.get("requestId") or entry.get("uuid")
+            self.replies.setdefault(key, (stamp, model))
+
+    def counts(self, since):
+        return Counter(model for stamp, model in self.replies.values() if stamp >= since)
+
+
+def window_start(limit, default_seconds):
+    """When the limit's current window began, or `default_seconds` ago if that isn't known."""
+    if limit and limit["resets_at"] and limit["window"]:
+        start = limit["resets_at"].timestamp() - limit["window"]
+        if start <= time.time():
+            return start
+    return time.time() - default_seconds
+
+
+def model_rows(snapshot, log):
+    limits = snapshot["limits"]
+    session = next((lim for lim in limits if lim["kind"] == "session"), None)
+    weekly = next((lim for lim in limits if lim["kind"] == "weekly_all"), None)
+    in_session = log.counts(window_start(session, WINDOWS["session"]))
+    in_week = log.counts(window_start(weekly, WINDOWS["weekly"]))
+    rows = [[("Models", "bold"), ("  Claude Code on this Mac", "dim")]]
+    if not in_week:
+        rows.append([("  no Claude Code replies this week", "dim")])
+        return rows
+    names = {model: model_name(model) for model in in_week}
+    name_w = max(12, max(len(n) for n in names.values()))
+    rows.append([(" " * (2 + name_w) + f"{'session':>9}{'week':>9}", "dim")])
+    total = sum(in_week.values())
+    for model, count in in_week.most_common():
+        share = f"{100 * count / total:5.0f}%"
+        rows.append([("  " + names[model].ljust(name_w), "plain"),
+                     (f"{in_session.get(model, 0):>9,}{count:>9,}", "plain"), (share, "dim")])
+    rows.append([("  replies; chats, Cowork and other computers aren't counted", "dim")])
+    return rows
+
+
 # ---------------------------------------------------------------- layout
 
 
-def rows_for(snapshot, bar_w, now, trend=None, trend_w=0):
+def rows_for(snapshot, bar_w, now, trend=None, trend_w=0, log=None):
     """Everything below the title as rows of [(text, style)], shared by the TUI and --once."""
     rows = []
     limits = snapshot["limits"]
@@ -435,6 +556,10 @@ def rows_for(snapshot, bar_w, now, trend=None, trend_w=0):
 
     if snapshot["spend"]:
         rows.append([(snapshot["spend"], "dim")])
+        rows.append([])
+
+    if log is not None:
+        rows += model_rows(snapshot, log)
         rows.append([])
 
     if trend is not None:
@@ -498,12 +623,14 @@ def main(stdscr, path=CONFIG_PATH):
     stdscr.timeout(1000)
     cache = Cache(path)
     trend = Trend()
+    log = ModelLog()
     force = False
     message, message_until = "", 0.0
 
     while True:
         before = cache.snapshot["fetched_at"] if cache.snapshot else None
         snapshot, error = cache.poll(force)
+        log.poll(force)
         if force:
             # `r` can only re-read the file; say whether Claude Code had written anything newer.
             after = snapshot["fetched_at"] if snapshot else None
@@ -540,7 +667,7 @@ def main(stdscr, path=CONFIG_PATH):
             label_w = max(len(lim["label"]) for lim in snapshot["limits"])
             bar_w = max(8, min(BAR_WIDTH, w - label_w - 12))
             trend_w = max(8, min(label_w + 2 + bar_w + 5, w - 5))
-            for row in fit_rows(rows_for(snapshot, bar_w, now, trend, trend_w), w - 3):
+            for row in fit_rows(rows_for(snapshot, bar_w, now, trend, trend_w, log), w - 3):
                 if y >= h - 3:
                     break
                 x = 2
@@ -582,7 +709,7 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 RED = "\033[31m"
 RESET = "\033[0m"
-ANSI = {"bold": BOLD, "dim": DIM, "title": CYAN, "mark": BOLD, "good": GREEN, "warn": YELLOW,
+ANSI = {"plain": "", "bold": BOLD, "dim": DIM, "title": CYAN, "mark": BOLD, "good": GREEN, "warn": YELLOW,
         "alert": RED, "good_bold": GREEN + BOLD, "warn_bold": YELLOW + BOLD, "alert_bold": RED + BOLD}
 
 
@@ -603,7 +730,9 @@ def print_once(path=CONFIG_PATH, color=True):
 
     now = datetime.now().astimezone()
     print(paint("Claude usage limits", CYAN + BOLD))
-    for row in rows_for(snapshot, BAR_WIDTH, now):
+    log = ModelLog()
+    log.poll(force=True)
+    for row in rows_for(snapshot, BAR_WIDTH, now, log=log):
         print(("  " + "".join(paint(text, ANSI[style]) for text, style in row)) if row else "")
     print()
     print(f"  {paint(fmt_age(snapshot['fetched_at']), YELLOW if is_stale(snapshot['fetched_at']) else DIM)}")

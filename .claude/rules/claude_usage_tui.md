@@ -25,6 +25,12 @@ minutes while a session is open. `Cache` re-reads only when the file's mtime cha
   add up to the weekly bar. Rows at 0% are left out.
 - **The trend** is in memory only: one reading per new `fetchedAtMs` of the session limit, drawn
   as a step line from the first reading to now. Nothing is written to disk; keep it that way.
+- **Models** come from Claude Code's session logs (`~/.claude/projects/**/*.jsonl`, subagents
+  included), not from the usage cache, which has no per-model figures. So they cover Claude Code
+  on this Mac only, and count replies, not usage of the limit. One reply is logged as several
+  lines sharing `message.id`, so replies are counted by id; `<synthetic>` entries are skipped.
+  `ModelLog` reads each log from where it last stopped (the logs only grow) and never a
+  half-written last line. "session" and "week" are the limits' current windows.
 - `rows_for()` lays out everything below the title as `[(text, style)]` rows that both the TUI
   (curses attributes) and `--once` (ANSI) render; `fit_rows()` wraps the text rows for narrow
   windows.
