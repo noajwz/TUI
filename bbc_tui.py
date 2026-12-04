@@ -369,14 +369,14 @@ def when(ts):
     return f"{moment:%a} {moment.day} {moment:%b}{year}, {moment:%H:%M}"
 
 
-def build_rows(stories, width):
+def build_rows(stories, width, summaries=True):
     """The story list as rows of (kind, text, story index), and the first row of each story."""
     rows, first = [], []
     for index, story in enumerate(stories):
         first.append(len(rows))
         for text in wrap_capped(story.title, width, TITLE_LINES):
             rows.append(("title", text, index))
-        for text in wrap_capped(story.summary, width, SUMMARY_LINES):
+        for text in wrap_capped(story.summary, width, SUMMARY_LINES) if summaries else ():
             rows.append(("summary", text, index))
         rows.append(("blank", "", index))
     return rows, first
@@ -471,6 +471,7 @@ class App:
         self.stdscr = stdscr
         self.section = section
         self.sort = sort                        # index into SORTS, shared by every section
+        self.summaries = False                  # `d` shows the feed's one-line summaries in the list
         self.feeds = {}
         self.articles = {}                      # link → Article, refetched after REFRESH_SECONDS
         self.read = set()                       # links opened in this session
@@ -557,6 +558,19 @@ class App:
             self.apply_sort(feed)
             feed.sel = feed.top = 0
         self.message = f"Sorted: {SORTS[self.sort][1]}"
+
+    def rows(self):
+        return build_rows(self.feed.stories, self.list_width(), self.summaries)
+
+    def toggle_summaries(self):
+        """Stories change height, so the list is scrolled to keep the selected one at the top."""
+        self.summaries = not self.summaries
+        for feed in self.feeds.values():
+            feed.top = 0                        # draw_list scrolls back to the selection
+        feed = self.feed
+        if feed.stories:
+            feed.top = self.rows()[1][min(feed.sel, len(feed.stories) - 1)]
+        self.message = "Summaries shown" if self.summaries else "Summaries hidden"
 
     def tick(self):
         """Refresh the list by itself once it is stale; never while a story is being read."""
@@ -676,7 +690,7 @@ class App:
             self.draw_footer("r retry  ←→ section  q quit")
             return
 
-        rows, first = build_rows(feed.stories, self.list_width())
+        rows, first = self.rows()
         feed.sel = max(0, min(feed.sel, len(feed.stories) - 1))
         sel_top = first[feed.sel]
         sel_end = first[feed.sel + 1] - 1 if feed.sel + 1 < len(first) else len(rows) - 1
@@ -708,7 +722,10 @@ class App:
                     self.put(y, meta_x + META_W - 1 - cwidth(meta), meta, curses.A_DIM)
             elif kind == "summary":
                 self.put(y, LEFT_MARGIN, text, curses.A_DIM if story.link in self.read else 0)
-        self.draw_footer("↑↓ move  Enter read  ←→ section  s sort  r refresh  o browser  w width  q quit")
+        hint = "↑↓ move  Enter read  ←→ section  s sort  d summaries  r refresh  o browser  w width  q quit"
+        if cwidth(hint) + 2 > self.stdscr.getmaxyx()[1]:
+            hint = "↑↓ Enter ←→  s sort  d summaries  r refresh  o browser  q quit"
+        self.draw_footer(hint)
 
     def draw_article(self):
         self.ensure_layout()
@@ -749,7 +766,7 @@ class App:
     def move_page(self, step):
         """Moves the selection by about one screenful of rows, whatever the stories' heights."""
         feed = self.feed
-        _, first = build_rows(feed.stories, self.list_width())
+        _, first = self.rows()
         if not first:
             return
         target = first[feed.sel] + step * self.list_height()
@@ -784,6 +801,8 @@ class App:
             self.load_feed(force=True)
         elif key == ord("s"):
             self.cycle_sort()
+        elif key == ord("d"):
+            self.toggle_summaries()
 
     def key_article(self, key):
         page = max(1, self.page_height() - 2)

@@ -33,6 +33,8 @@ story opening in the terminal. The list is `parse_feed()` → `build_rows()`; a 
   applies to `--once`. `Feed.editorial` keeps the feed's own order and `Feed.stories` is the
   sorted view everything else indexes, so `n`/`p` in a story follow the sorted list. A new sort
   jumps to the top; a refresh keeps the selected story selected, as before.
+- The list shows headlines only by default; `d` toggles the feed's summaries for every section.
+  The feed's summary is one sentence, capped at `SUMMARY_LINES` rows. `--once` always prints them.
 
 Testing: run `parse_article()` + `layout()` over every story in the live feeds (about 140 pages,
 go gently) and assert no line is wider than the width and that no `, external` or `BOILERPLATE`
