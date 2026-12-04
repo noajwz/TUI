@@ -4,6 +4,10 @@
 Reads the utilization block Claude Code caches in ~/.claude.json, so it needs
 no credentials and makes no network calls.  Any running Claude Code session
 refreshes that cache, which is what makes this live rather than a snapshot.
+
+Each limit also says whether you are on pace to run out before it resets, the
+weekly one where its usage went, and while it runs it draws how the session
+limit has climbed since it was opened.
 """
 
 import argparse
@@ -11,15 +15,26 @@ import curses
 import json
 import os
 import sys
+import textwrap
 import time
 from datetime import datetime
 
 CONFIG_PATH = os.path.expanduser("~/.claude.json")
 REFRESH_SECONDS = 2       # how often to stat the cache file
-STALE_SECONDS = 15 * 60   # older than this and the numbers get a warning
+STALE_SECONDS = 10 * 60   # Claude Code rewrites them about every 5 minutes while a session is in use
+MESSAGE_SECONDS = 5       # how long the answer to `r` stays in the footer
 BAR_WIDTH = 32
 BAR_FILLED = "█"
 BAR_EMPTY = "░"
+BAR_MARK = "│"            # how much of the limit's window has passed
+MIN_PACE_FRACTION = 0.1   # before this much of a window has passed, a forecast is guesswork
+TREND_CHARS = "▁▂▃▄▅▆▇█"
+TREND_MIN_SPAN = 5        # percentage points the trend's height covers at least
+MAX_SAMPLES = 5000
+
+HOUR = 3600
+# How long each kind of window lasts, which is what places the pace mark and the forecast.
+WINDOWS = {"session": 5 * HOUR, "weekly": 7 * 24 * HOUR}
 
 # Labels for the limit kinds the cache reports.  Anything unlisted falls back
 # to a prettified version of its own key, so a new limit still shows up.
@@ -34,12 +49,12 @@ LIMIT_LABELS = {
 
 # Older caches have no "limits" array, only these top-level buckets.
 LEGACY_BUCKETS = [
-    ("five_hour", "Session (5h)"),
-    ("seven_day", "Weekly (all models)"),
-    ("seven_day_opus", "Weekly (Opus)"),
-    ("seven_day_sonnet", "Weekly (Sonnet)"),
-    ("seven_day_cowork", "Weekly (Cowork)"),
-    ("seven_day_oauth_apps", "Weekly (OAuth apps)"),
+    ("five_hour", "session", "Session (5h)"),
+    ("seven_day", "weekly_all", "Weekly (all models)"),
+    ("seven_day_opus", "weekly_opus", "Weekly (Opus)"),
+    ("seven_day_sonnet", "weekly_sonnet", "Weekly (Sonnet)"),
+    ("seven_day_cowork", "weekly_cowork", "Weekly (Cowork)"),
+    ("seven_day_oauth_apps", "weekly_oauth_apps", "Weekly (OAuth apps)"),
 ]
 
 PLAN_NAMES = {
@@ -81,6 +96,21 @@ def label_for(kind, scope=None):
     return label
 
 
+def window_for(kind, group=None):
+    """Seconds a limit's window lasts, or None for a kind it can't be known for."""
+    for name in (group, kind):
+        name = str(name or "")
+        for prefix, seconds in WINDOWS.items():
+            if name.startswith(prefix):
+                return seconds
+    return None
+
+
+def precise(entry, key, fallback):
+    value = entry.get(key)
+    return float(value) if isinstance(value, (int, float)) else fallback
+
+
 def limits_from(util):
     """Flatten the utilization block into [{label, percent, severity, ...}]."""
     limits = []
@@ -94,15 +124,18 @@ def limits_from(util):
                 continue
             kind = entry.get("kind") or entry.get("group") or "limit"
             limits.append({
+                "kind": str(kind),
                 "label": label_for(str(kind), entry.get("scope")),
                 "percent": float(percent),
+                "precise": precise(entry, "percent_precise", float(percent)),
                 "severity": entry.get("severity"),
                 "resets_at": parse_ts(entry.get("resets_at")),
+                "window": window_for(kind, entry.get("group")),
                 "active": bool(entry.get("is_active", True)),
             })
         return limits
 
-    for key, label in LEGACY_BUCKETS:
+    for key, kind, label in LEGACY_BUCKETS:
         bucket = util.get(key)
         if not isinstance(bucket, dict):
             continue
@@ -110,13 +143,35 @@ def limits_from(util):
         if not isinstance(percent, (int, float)):
             continue
         limits.append({
+            "kind": kind,
             "label": label,
             "percent": float(percent),
+            "precise": precise(bucket, "utilization_precise", float(percent)),
             "severity": None,
             "resets_at": parse_ts(bucket.get("resets_at")),
+            "window": window_for(kind),
             "active": True,
         })
     return limits
+
+
+def breakdown_from(util):
+    """Where the week's usage went: [(source, percent of the weekly limit)], biggest first.
+
+    Sources with nothing to show are left out, so an empty list means there is nothing to say.
+    """
+    rows = (util.get("seven_day_breakdown") or {}).get("rows")
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        share = row.get("percent_of_limit")
+        name = row.get("display_name") or str(row.get("key") or "").replace("_", " ").capitalize()
+        if isinstance(share, (int, float)) and share > 0 and name:
+            out.append((str(name), float(share)))
+    return sorted(out, key=lambda item: -item[1])
 
 
 def spend_line(util):
@@ -159,6 +214,7 @@ def read_usage(path=CONFIG_PATH):
         "name": account.get("displayName") or account.get("emailAddress") or "",
         "plan": PLAN_NAMES.get(org_type, org_type),
         "spend": spend_line(util),
+        "breakdown": breakdown_from(util),
     }, None
 
 
@@ -226,13 +282,70 @@ def fmt_age(fetched_at, now=None):
     return f"updated {fmt_delta(age)} ago" if age >= 1 else "updated just now"
 
 
+def stale_note(fetched_at, now=None):
+    """A warning that the numbers are old and why, or None while they are fresh."""
+    if not is_stale(fetched_at, now):
+        return None
+    age = fmt_delta((now or time.time()) - fetched_at)
+    return (f"These numbers are {age} old. Claude Code only updates them while a session is in use, "
+            f"and this tool can't fetch them itself.")
+
+
 def is_stale(fetched_at, now=None):
     return fetched_at is not None and (now or time.time()) - fetched_at > STALE_SECONDS
 
 
-def draw_bar(percent, width=BAR_WIDTH):
-    filled = max(0, min(width, round(width * percent / 100)))
-    return BAR_FILLED * filled + BAR_EMPTY * (width - filled)
+def elapsed_fraction(limit, at):
+    """How much of the limit's window had passed at `at` (an aware datetime), or None."""
+    if limit["resets_at"] is None or not limit["window"]:
+        return None
+    left = (limit["resets_at"] - at).total_seconds()
+    return max(0.0, min(1.0, 1 - left / limit["window"]))
+
+
+def pace(limit, fetched_at):
+    """(text, level) saying where this limit is heading, or None when there's nothing to say.
+
+    It extrapolates the window's use so far in a straight line, measured at the moment the
+    numbers were fetched rather than now, as that is when they were true.
+    """
+    if fetched_at is None:
+        return None
+    at = datetime.fromtimestamp(fetched_at).astimezone()
+    elapsed = elapsed_fraction(limit, at)
+    if elapsed is None or elapsed >= 1:
+        return None
+    used = limit["precise"]
+    if used >= 100:
+        return None                             # the reset line already says when it's back
+    if elapsed < MIN_PACE_FRACTION:
+        return "too early in the window to forecast", 0
+    projected = used / elapsed
+    if projected < 100:
+        return f"on pace for about {projected:.0f}% by the reset", level({"percent": projected})
+    start = limit["resets_at"].timestamp() - limit["window"]
+    runs_out = start + (fetched_at - start) * 100 / used
+    early = limit["resets_at"].timestamp() - runs_out
+    clock = datetime.fromtimestamp(runs_out).astimezone()
+    stamp = clock.strftime("%H:%M") if clock.date() == at.date() else clock.strftime("%a %H:%M")
+    return f"at this rate it runs out at {stamp}, {fmt_delta(early)} before the reset", 2
+
+
+def bar_cells(limit, width, now=None):
+    """The bar as [(text, style)]: filled, the mark for time passed, then empty."""
+    filled = max(0, min(width, round(width * limit["percent"] / 100)))
+    style = ("good", "warn", "alert")[level(limit)]
+    cells = [(BAR_FILLED, style)] * filled + [(BAR_EMPTY, style)] * (width - filled)
+    elapsed = elapsed_fraction(limit, now or datetime.now().astimezone())
+    if elapsed is not None:
+        cells[min(width - 1, int(elapsed * width))] = (BAR_MARK, "mark")
+    runs = []
+    for char, style in cells:
+        if runs and runs[-1][1] == style:
+            runs[-1] = (runs[-1][0] + char, style)
+        else:
+            runs.append((char, style))
+    return runs
 
 
 def level(limit):
@@ -250,6 +363,111 @@ def level(limit):
     return 0
 
 
+# ---------------------------------------------------------------- trend
+
+
+class Trend:
+    """Readings of one limit, kept for as long as the TUI runs. Nothing is written to disk."""
+
+    def __init__(self):
+        self.samples = []                       # [(fetched_at, precise percent)]
+
+    def add(self, fetched_at, percent):
+        if fetched_at is None or (self.samples and fetched_at <= self.samples[-1][0]):
+            return                              # the same reading, seen again
+        self.samples.append((fetched_at, percent))
+        del self.samples[:-MAX_SAMPLES]
+
+    def ready(self):
+        return len(self.samples) >= 2
+
+    def line(self, width, now=None):
+        """The readings as a step line from the first to `now`, one character per time slice."""
+        now = max(now or time.time(), self.samples[-1][0])
+        start = self.samples[0][0]
+        values = [v for _, v in self.samples]
+        low = min(values)
+        high = max(max(values), low + TREND_MIN_SPAN)
+        out, at = [], 0
+        for col in range(width):
+            edge = start + (now - start) * (col + 1) / width
+            while at + 1 < len(self.samples) and self.samples[at + 1][0] <= edge:
+                at += 1
+            share = (self.samples[at][1] - low) / (high - low)
+            out.append(TREND_CHARS[min(len(TREND_CHARS) - 1, int(share * len(TREND_CHARS)))])
+        return "".join(out)
+
+    def caption(self, now=None):
+        first_at, first = self.samples[0]
+        last = self.samples[-1][1]
+        since = datetime.fromtimestamp(first_at).strftime("%H:%M")
+        span = fmt_delta((now or time.time()) - first_at)
+        change = last - first
+        moved = f"{change:+.0f} points" if round(change) else "no change"
+        return f"since {since}: {first:.0f}% → {last:.0f}%  ({moved} in {span})"
+
+
+# ---------------------------------------------------------------- layout
+
+
+def rows_for(snapshot, bar_w, now, trend=None, trend_w=0):
+    """Everything below the title as rows of [(text, style)], shared by the TUI and --once."""
+    rows = []
+    limits = snapshot["limits"]
+    label_w = max(len(lim["label"]) for lim in limits)
+    indent = " " * (label_w + 2)
+    for lim in limits:
+        style = ("good", "warn", "alert")[level(lim)]
+        rows.append([(lim["label"].ljust(label_w) + "  ", "bold")]
+                    + bar_cells(lim, bar_w, now) + [(f" {lim['percent']:>3.0f}%", style + "_bold")])
+        reset = fmt_reset(lim["resets_at"], now)
+        if reset:
+            suffix = "" if lim["active"] else "   not the binding limit"
+            rows.append([(indent + reset + suffix, "dim")])
+        forecast = pace(lim, snapshot["fetched_at"])
+        if forecast:
+            text, how = forecast
+            rows.append([(indent + text, ("dim", "warn", "alert")[how])])
+        if lim["kind"] == "weekly_all" and snapshot["breakdown"]:
+            parts = " · ".join(f"{name} {share:.0f}%" for name, share in snapshot["breakdown"])
+            rows.append([(indent + "used by " + parts, "dim")])
+        rows.append([])
+
+    if snapshot["spend"]:
+        rows.append([(snapshot["spend"], "dim")])
+        rows.append([])
+
+    if trend is not None:
+        session = next((lim for lim in limits if lim["kind"] == "session"), None)
+        if session:
+            rows.append([("Session trend", "bold")])
+            if trend.ready():
+                rows.append([(trend.line(trend_w), "title")])
+                rows.append([(trend.caption(), "dim")])
+            else:
+                rows.append([("waiting for a second reading; Claude Code refreshes the numbers every few "
+                              "minutes while a session is open", "dim")])
+    while rows and not rows[-1]:
+        rows.pop()
+    return rows
+
+
+def fit_rows(rows, width):
+    """Wraps rows that are a single run of text to `width`, keeping their indent; bars stay as they are."""
+    out = []
+    for row in rows:
+        if len(row) != 1 or len(row[0][0]) <= width:
+            out.append(row)
+            continue
+        text, style = row[0]
+        indent = text[:len(text) - len(text.lstrip())]
+        if len(indent) > width // 2:            # a narrow window gets the space back
+            indent = "  "
+        for line in textwrap.wrap(text.strip(), width, initial_indent=indent, subsequent_indent=indent):
+            out.append([(line, style)])
+    return out
+
+
 # ---------------------------------------------------------------- curses UI
 
 TITLE_PAIR, GOOD_PAIR, WARN_PAIR, ALERT_PAIR, DIM_PAIR = 1, 2, 3, 4, 5
@@ -265,13 +483,33 @@ def main(stdscr, path=CONFIG_PATH):
     curses.init_pair(WARN_PAIR, curses.COLOR_YELLOW, -1)   # getting close
     curses.init_pair(ALERT_PAIR, curses.COLOR_RED, -1)     # nearly out
     curses.init_pair(DIM_PAIR, curses.COLOR_WHITE, -1)     # labels / chrome
+    attrs = {
+        "bold": curses.A_BOLD,
+        "dim": curses.color_pair(DIM_PAIR),
+        "title": curses.color_pair(TITLE_PAIR),
+        "mark": curses.A_BOLD,
+        "good": curses.color_pair(GOOD_PAIR),
+        "warn": curses.color_pair(WARN_PAIR),
+        "alert": curses.color_pair(ALERT_PAIR),
+    }
+    for name in ("good", "warn", "alert"):
+        attrs[name + "_bold"] = attrs[name] | curses.A_BOLD
 
     stdscr.timeout(1000)
     cache = Cache(path)
+    trend = Trend()
     force = False
+    message, message_until = "", 0.0
 
     while True:
+        before = cache.snapshot["fetched_at"] if cache.snapshot else None
         snapshot, error = cache.poll(force)
+        if force:
+            # `r` can only re-read the file; say whether Claude Code had written anything newer.
+            after = snapshot["fetched_at"] if snapshot else None
+            message = ("Newer numbers loaded." if after != before else
+                       "Nothing newer yet: Claude Code writes new numbers while a session is in use.")
+            message_until = time.monotonic() + MESSAGE_SECONDS
         force = False
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -284,32 +522,32 @@ def main(stdscr, path=CONFIG_PATH):
         put(0, max(0, (w - len(title)) // 2), title, curses.color_pair(TITLE_PAIR) | curses.A_BOLD)
 
         y = 2
+        note = stale_note(snapshot["fetched_at"]) if snapshot else None
+        if note:
+            for row in fit_rows([[(note, "warn")]], w - 3):
+                put(y, 2, row[0][0], curses.color_pair(WARN_PAIR))
+                y += 1
+            y += 1
         if error:
             put(y, 2, error, curses.color_pair(ALERT_PAIR))
         elif not snapshot["limits"]:
             put(y, 2, "No limits reported.", curses.color_pair(DIM_PAIR))
         else:
+            session = next((lim for lim in snapshot["limits"] if lim["kind"] == "session"), None)
+            if session:
+                trend.add(snapshot["fetched_at"], session["precise"])
             now = datetime.now().astimezone()
-            limits = snapshot["limits"]
-            label_w = max(len(lim["label"]) for lim in limits)
-            bar_w = max(8, min(BAR_WIDTH, w - label_w - 16))
-            for lim in limits:
-                pair = curses.color_pair(LEVEL_PAIRS[level(lim)])
-                put(y, 2, lim["label"].ljust(label_w), curses.A_BOLD)
-                put(y, 4 + label_w, draw_bar(lim["percent"], bar_w), pair)
-                put(y, 5 + label_w + bar_w, f"{lim['percent']:>3.0f}%", pair | curses.A_BOLD)
-                y += 1
-                reset = fmt_reset(lim["resets_at"], now)
-                if reset:
-                    suffix = "" if lim["active"] else "   not the binding limit"
-                    put(y, 4, reset + suffix, curses.color_pair(DIM_PAIR))
-                    y += 1
-                y += 1
+            label_w = max(len(lim["label"]) for lim in snapshot["limits"])
+            bar_w = max(8, min(BAR_WIDTH, w - label_w - 12))
+            trend_w = max(8, min(label_w + 2 + bar_w + 5, w - 5))
+            for row in fit_rows(rows_for(snapshot, bar_w, now, trend, trend_w), w - 3):
                 if y >= h - 3:
                     break
-
-            if snapshot["spend"] and y < h - 3:
-                put(y, 2, snapshot["spend"], curses.color_pair(DIM_PAIR))
+                x = 2
+                for text, style in row:
+                    put(y, x, text, attrs.get(style, 0))
+                    x += len(text)
+                y += 1
 
         if snapshot:
             info_y = h - 2   # sits just above the footer, whatever the height
@@ -320,7 +558,12 @@ def main(stdscr, path=CONFIG_PATH):
             attr = curses.color_pair(WARN_PAIR if is_stale(snapshot["fetched_at"]) else DIM_PAIR)
             put(info_y, max(0, w - len(age) - 3), age, attr)
 
-        put(h - 1, 2, "q quit    r refresh", curses.color_pair(DIM_PAIR))
+        keys = f"q quit    r re-read    {BAR_MARK} time passed in the window"
+        if len(keys) > w - 3:
+            keys = f"q quit  r re-read  {BAR_MARK} time passed"
+        if message and time.monotonic() < message_until:
+            keys = message if len(message) <= w - 3 else message.split(":")[0] + "."
+        put(h - 1, 2, keys, curses.color_pair(DIM_PAIR))
         stdscr.refresh()
 
         key = stdscr.getch()
@@ -339,7 +582,8 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 RED = "\033[31m"
 RESET = "\033[0m"
-LEVEL_COLORS = (GREEN, YELLOW, RED)
+ANSI = {"bold": BOLD, "dim": DIM, "title": CYAN, "mark": BOLD, "good": GREEN, "warn": YELLOW,
+        "alert": RED, "good_bold": GREEN + BOLD, "warn_bold": YELLOW + BOLD, "alert_bold": RED + BOLD}
 
 
 def print_once(path=CONFIG_PATH, color=True):
@@ -358,19 +602,14 @@ def print_once(path=CONFIG_PATH, color=True):
         return 0
 
     now = datetime.now().astimezone()
-    label_w = max(len(lim["label"]) for lim in limits)
     print(paint("Claude usage limits", CYAN + BOLD))
-    for lim in limits:
-        code = LEVEL_COLORS[level(lim)]
-        bar = paint(draw_bar(lim["percent"]), code)
-        percent = paint(f"{lim['percent']:>3.0f}%", code + BOLD)
-        print(f"  {lim['label'].ljust(label_w)}  {bar} {percent}")
-        reset = fmt_reset(lim["resets_at"], now)
-        if reset:
-            print(f"  {' ' * label_w}  {paint(reset, DIM)}")
-    if snapshot["spend"]:
-        print(f"  {snapshot['spend']}")
+    for row in rows_for(snapshot, BAR_WIDTH, now):
+        print(("  " + "".join(paint(text, ANSI[style]) for text, style in row)) if row else "")
+    print()
     print(f"  {paint(fmt_age(snapshot['fetched_at']), YELLOW if is_stale(snapshot['fetched_at']) else DIM)}")
+    note = stale_note(snapshot["fetched_at"])
+    if note:
+        print(f"  {paint(note, YELLOW)}")
     return 0
 
 
