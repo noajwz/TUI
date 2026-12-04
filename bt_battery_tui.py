@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
-"""Terminal UI showing battery levels for Bluetooth devices (macOS)."""
+"""Terminal UI showing battery levels: this Mac's own and its Bluetooth devices' (macOS).
 
+Three macOS tools, no network: `system_profiler` lists the Bluetooth devices and the levels of
+earbuds and their case, `ioreg` has the level of devices it leaves out (a Magic Mouse, keyboard or
+trackpad), matched by Bluetooth address, and `pmset` reports the Mac's battery.
+"""
+
+import argparse
 import curses
 import json
+import plistlib
+import re
 import subprocess
+import sys
+import textwrap
 import time
 
 REFRESH_SECONDS = 5
+COMMAND_TIMEOUT = 5
+LOW, MEDIUM = 20, 50                           # below these a level turns red, then yellow
+MIN_BAR, MAX_BAR = 10, 30
+LABEL_W = 8
 
 BATTERY_LABELS = {
     "Main": "Battery",
@@ -15,21 +29,57 @@ BATTERY_LABELS = {
     "Right": "Right",
 }
 
+# "83%; discharging; 5:05 remaining present: true", one line per internal battery
+PMSET_RE = re.compile(r"InternalBattery.*?(\d+)%;\s*([^;]+);\s*([^\t\n]*?)\s*present")
+
+
+# ---------------------------------------------------------------- reading
+
+
+def run(command, text=True):
+    """(stdout, error) of a command; never raises."""
+    try:
+        out = subprocess.run(command, capture_output=True, text=text, timeout=COMMAND_TIMEOUT, check=True)
+        return out.stdout, None
+    except subprocess.TimeoutExpired:
+        return None, f"{command[0]} took longer than {COMMAND_TIMEOUT}s"
+    except (subprocess.CalledProcessError, OSError) as e:
+        return None, f"{command[0]} failed: {e}"
+
+
+def address_key(address):
+    """system_profiler writes 94:21:57:E2:09:A6 where ioreg writes 94-21-57-e2-09-a6."""
+    return str(address or "").lower().replace("-", ":")
+
+
+def ioreg_levels():
+    """{address: percent} for the devices ioreg knows a level for; {} if it can't say."""
+    out, error = run(["ioreg", "-r", "-k", "BatteryPercent", "-a"], text=False)
+    if error or not out:
+        return {}
+    try:
+        entries = plistlib.loads(out)
+    except (plistlib.InvalidFileException, ValueError):
+        return {}
+    levels = {}
+    for entry in entries if isinstance(entries, list) else []:
+        percent = entry.get("BatteryPercent")
+        if entry.get("DeviceAddress") and isinstance(percent, int):
+            levels[address_key(entry["DeviceAddress"])] = percent
+    return levels
+
 
 def fetch_devices():
-    try:
-        out = subprocess.run(
-            ["system_profiler", "-json", "SPBluetoothDataType"],
-            capture_output=True, text=True, timeout=5, check=True,
-        ).stdout
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
-        return [], str(e)
-
+    """([device], error) for every paired Bluetooth device, connected ones first."""
+    out, error = run(["system_profiler", "-json", "SPBluetoothDataType"])
+    if error:
+        return [], error
     try:
         data = json.loads(out)["SPBluetoothDataType"][0]
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
-        return [], f"unexpected output: {e}"
+        return [], f"unexpected output from system_profiler: {e}"
 
+    extra = ioreg_levels()
     devices = []
     for connected, key in ((True, "device_connected"), (False, "device_not_connected")):
         for entry in data.get(key, []):
@@ -40,103 +90,217 @@ def fetch_devices():
                         suffix = field.replace("device_batteryLevel", "")
                         label = BATTERY_LABELS.get(suffix, suffix or "Battery")
                         try:
-                            pct = int(str(value).rstrip("%"))
+                            batteries.append((label, int(str(value).rstrip("%"))))
                         except ValueError:
                             continue
-                        batteries.append((label, pct))
+                level = extra.get(address_key(attrs.get("device_address")))
+                if connected and not batteries and level is not None:
+                    batteries.append(("Battery", level))
                 devices.append({
                     "name": name,
                     "connected": connected,
-                    "minor_type": attrs.get("device_minorType", ""),
+                    "kind": attrs.get("device_minorType", ""),
                     "batteries": batteries,
                 })
     return devices, None
 
 
-def battery_color_pair(pct):
-    if pct < 20:
-        return 4
-    if pct < 50:
-        return 3
-    return 2
+def fetch_mac():
+    """The Mac's own battery as {percent, state, remaining, on_power}, or None without one."""
+    out, error = run(["pmset", "-g", "batt"])
+    if error or not out:
+        return None
+    match = PMSET_RE.search(out)
+    if not match:
+        return None                             # a desktop Mac has no battery to report
+    remaining = match.group(3).strip()
+    remaining = remaining.replace(" remaining", "") if re.match(r"\d+:\d\d", remaining) else ""
+    if remaining == "0:00":
+        remaining = ""
+    return {
+        "percent": int(match.group(1)),
+        "state": match.group(2).strip(),
+        "remaining": remaining,
+        "on_power": "'AC Power'" in out,
+    }
+
+
+def fetch():
+    devices, error = fetch_devices()
+    return {"mac": fetch_mac(), "devices": devices, "error": error, "at": time.time()}
+
+
+# ---------------------------------------------------------------- layout
+
+
+def level_style(pct):
+    if pct < LOW:
+        return "low"
+    if pct < MEDIUM:
+        return "medium"
+    return "good"
 
 
 def draw_bar(width, pct):
     filled = max(0, min(width, round(width * pct / 100)))
-    return "#" * filled + "-" * (width - filled)
+    return "█" * filled + "░" * (width - filled)
+
+
+def battery_row(indent, label, pct, bar_w, note=""):
+    style = level_style(pct)
+    row = [(" " * indent + label.ljust(LABEL_W), "plain"), (draw_bar(bar_w, pct), style),
+           (f" {pct:3d}%", style + "_bold")]
+    if note:
+        row.append(("  " + note, "dim"))
+    return row
+
+
+def mac_note(mac):
+    state = mac["state"]
+    if state == "charging":
+        text = "charging" + (f", full in {mac['remaining']}" if mac["remaining"] else "")
+    elif state == "discharging":
+        text = "on battery" + (f", {mac['remaining']} left" if mac["remaining"] else "")
+    elif state in ("charged", "finishing charge"):
+        text = state
+    else:
+        text = "plugged in, not charging" if mac["on_power"] else state
+    return text
+
+
+def build_rows(snapshot, width):
+    """Everything below the title as rows of [(text, style)], for the TUI and --once alike."""
+    bar_w = max(MIN_BAR, min(MAX_BAR, width - LABEL_W - 26))
+    rows = []
+    if snapshot["mac"]:
+        mac = snapshot["mac"]
+        rows.append([("This Mac", "heading")])
+        rows.append(battery_row(2, "Battery", mac["percent"], bar_w, mac_note(mac)))
+        rows.append([])
+
+    if snapshot["error"]:
+        rows.append([(f"Bluetooth: {snapshot['error']}", "low")])
+        return rows
+
+    devices = snapshot["devices"]
+    connected = [d for d in devices if d["connected"]]
+    offline = [d for d in devices if not d["connected"]]
+    if connected:
+        rows.append([("Connected", "heading")])
+        for device in connected:
+            name_w = max(10, width - 4 - len(device["kind"]) - 2)
+            name = device["name"] if len(device["name"]) <= name_w else device["name"][:name_w - 1] + "…"
+            rows.append([("  " + name, "bold")]
+                        + ([("  " + device["kind"], "dim")] if device["kind"] else []))
+            for label, pct in device["batteries"]:
+                rows.append(battery_row(4, label, pct, bar_w))
+            if not device["batteries"]:
+                rows.append([("    no battery level reported", "dim")])
+        rows.append([])
+    elif not offline:
+        rows.append([("No Bluetooth devices paired.", "dim")])
+
+    if offline:
+        # macOS keeps no level for a device that isn't connected, so the names are all there is.
+        rows.append([(f"Not connected ({len(offline)})", "heading")])
+        # Non-breaking spaces inside each name, so a line only breaks between names.
+        names = ", ".join(d["name"].replace(" ", "\xa0") for d in offline)
+        for line in textwrap.wrap(names, max(10, width - 4)):
+            rows.append([("  " + line.replace("\xa0", " "), "dim")])
+    while rows and not rows[-1]:
+        rows.pop()
+    return rows
+
+
+def fmt_age(seconds):
+    seconds = int(seconds)
+    return f"{seconds}s ago" if seconds < 60 else f"{seconds // 60}m {seconds % 60}s ago"
+
+
+# ---------------------------------------------------------------- curses UI
 
 
 def main(stdscr):
     curses.curs_set(0)
     curses.start_color()
     curses.use_default_colors()
-    curses.init_pair(1, curses.COLOR_CYAN, -1)    # title
+    curses.init_pair(1, curses.COLOR_CYAN, -1)    # title, headings
     curses.init_pair(2, curses.COLOR_GREEN, -1)   # good battery
     curses.init_pair(3, curses.COLOR_YELLOW, -1)  # medium battery
     curses.init_pair(4, curses.COLOR_RED, -1)     # low battery
     curses.init_pair(5, curses.COLOR_WHITE, -1)   # dim / labels
+    attrs = {"plain": 0, "bold": curses.A_BOLD, "dim": curses.color_pair(5),
+             "heading": curses.color_pair(1) | curses.A_BOLD,
+             "good": curses.color_pair(2), "medium": curses.color_pair(3), "low": curses.color_pair(4)}
+    for name in ("good", "medium", "low"):
+        attrs[name + "_bold"] = attrs[name] | curses.A_BOLD
 
     stdscr.timeout(1000)
-    devices, error = fetch_devices()
-    last_fetch = time.time()
+    snapshot = fetch()
 
     while True:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
 
         def put(y, x, text, attr=0, h=h, w=w):
-            if 0 <= y < h and x < w:
+            if 0 <= y < h and x < w - 1:
                 stdscr.addnstr(y, x, text, max(0, w - x - 1), attr)
 
-        title = " Bluetooth Battery Monitor "
-        put(0, max(0, (w - len(title)) // 2), title, curses.color_pair(1) | curses.A_BOLD)
+        title = "Battery levels"
+        put(0, max(0, (w - len(title)) // 2), title, attrs["heading"])
 
-        if error:
-            put(2, 2, f"Error: {error}", curses.color_pair(4))
-        elif not devices:
-            put(2, 2, "No Bluetooth devices found.", curses.color_pair(5))
-        else:
-            connected = [d for d in devices if d["connected"]]
-            not_connected = [d for d in devices if not d["connected"]]
+        y = 2
+        for row in build_rows(snapshot, w - 3):
+            if y >= h - 2:
+                break
+            x = 2
+            for text, style in row:
+                put(y, x, text, attrs[style])
+                x += len(text)
+            y += 1
 
-            y = 2
-            for section_title, section in (("Connected", connected), ("Not Connected", not_connected)):
-                if not section:
-                    continue
-                put(y, 2, section_title, curses.color_pair(1) | curses.A_BOLD)
-                y += 1
-                for d in section:
-                    if y >= h - 2:
-                        break
-                    name = d["name"]
-                    put(y, 4, name, curses.A_BOLD)
-                    y += 1
-                    if d["batteries"]:
-                        for label, pct in d["batteries"]:
-                            if y >= h - 2:
-                                break
-                            bar = draw_bar(20, pct)
-                            attr = curses.color_pair(battery_color_pair(pct))
-                            put(y, 6, f"{label:8s} [{bar}] {pct:3d}%", attr)
-                            y += 1
-                    else:
-                        put(y, 6, "(no battery data)", curses.color_pair(5))
-                        y += 1
-                y += 1
-
-        age = int(time.time() - last_fetch)
-        footer = f"updated {age}s ago  ·  r: refresh  ·  q: quit"
-        put(h - 1, 2, footer, curses.color_pair(5))
+        footer = f"updated {fmt_age(time.time() - snapshot['at'])}  ·  r refresh  ·  q quit"
+        if len(footer) > w - 3:
+            footer = f"r refresh  q quit  {fmt_age(time.time() - snapshot['at'])}"
+        put(h - 1, 2, footer, attrs["dim"])
 
         stdscr.refresh()
         key = stdscr.getch()
 
         if key in (ord("q"), ord("Q")):
             break
-        elif key in (ord("r"), ord("R")) or (key == -1 and time.time() - last_fetch >= REFRESH_SECONDS):
-            devices, error = fetch_devices()
-            last_fetch = time.time()
+        elif key in (ord("r"), ord("R")) or (key == -1 and time.time() - snapshot["at"] >= REFRESH_SECONDS):
+            snapshot = fetch()
+
+
+# ---------------------------------------------------------------- one-shot
+
+ANSI = {"plain": "", "bold": "\033[1m", "dim": "\033[2m", "heading": "\033[1;36m",
+        "good": "\033[32m", "medium": "\033[33m", "low": "\033[31m",
+        "good_bold": "\033[1;32m", "medium_bold": "\033[1;33m", "low_bold": "\033[1;31m"}
+RESET = "\033[0m"
+
+
+def print_once(color):
+    snapshot = fetch()
+    for row in build_rows(snapshot, 76):
+        line = "".join(f"{ANSI[style]}{text}{RESET}" if color and ANSI[style] else text for text, style in row)
+        print(line.rstrip())
+    return 1 if snapshot["error"] and not snapshot["mac"] else 0
+
+
+def cli():
+    parser = argparse.ArgumentParser(description="Battery levels of this Mac and its Bluetooth devices.")
+    parser.add_argument("--once", action="store_true", help="print the levels once and exit")
+    args = parser.parse_args()
+    if args.once or not sys.stdout.isatty():
+        return print_once(sys.stdout.isatty())
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 if __name__ == "__main__":
-    curses.wrapper(main)
+    sys.exit(cli())
