@@ -4,3 +4,5 @@ __pycache__/
 !.claude/rules/
 .ess_url
 TEST.csv
+old.txt
+new.txt
