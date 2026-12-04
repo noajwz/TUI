@@ -14,7 +14,7 @@ script runs on its own with `python3`.
 | `chan_tui.py` | 4chan reader — boards, catalogs and threads with greentext, quote previews, back-links and a watch mode |
 | `bbc_tui.py` | BBC News world headlines from the RSS feeds, by region, with the full text of each story |
 | `termimage.py` | Shows images in the terminal, as real pixels or as coloured characters |
-| `claude_usage_tui.py` | Live view of how much of your Claude usage limits is spent |
+| `claude_usage_tui.py` | Live view of how much of your Claude usage limits is spent — whether you're on pace to run out before each reset, where the week's usage went, and how the session climbs while you watch |
 | `rooster_tui.py` | Work roster from an `.ics` subscription feed, re-fetched while you watch |
 | `reminders_tui.py` | Apple Reminders in the terminal: tick off, add, reschedule, edit notes |
 | `calendar_tui.py` | Apple Calendar in the terminal — month, week and agenda views of every account, read-only |
