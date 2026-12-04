@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Terminal UI Wordle: guess the hidden five-letter word in six tries."""
+"""Terminal UI Wordle: guess the hidden five-letter word in six tries.
+
+Finished games are counted in a small statistics file outside the repository (STATS_PATH):
+games played, wins, streaks and how many guesses each win took.
+"""
 
 import argparse
 import curses
 import datetime
+import json
+import os
 import random
 import subprocess
 
 WORD_LEN = 5
 MAX_GUESSES = 6
 DICT_PATH = "/usr/share/dict/words"
+STATS_PATH = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                          "wordle_tui.json")
+DAILY_KEEP = 400          # daily dates remembered, so a replayed daily word isn't counted twice
 
 HIT, NEAR, MISS, BLANK = 3, 2, 1, 0
 
@@ -194,6 +203,69 @@ def copy_to_clipboard(text):
         return False
 
 
+# ---------------------------------------------------------------- statistics
+
+
+def empty_stats():
+    return {"played": 0, "won": 0, "streak": 0, "best": 0, "guesses": [0] * MAX_GUESSES, "daily": []}
+
+
+def load_stats(path=STATS_PATH):
+    """(stats, error). A missing file is a fresh start; an unreadable one is reported and left alone."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return empty_stats(), None
+    except (OSError, ValueError) as e:
+        return None, f"stats not saved: can't read {path} ({e.__class__.__name__})"
+    stats = empty_stats()
+    for key in ("played", "won", "streak", "best"):
+        if isinstance(data.get(key), int):
+            stats[key] = data[key]
+    guesses = data.get("guesses")
+    if isinstance(guesses, list) and len(guesses) == MAX_GUESSES and all(isinstance(n, int) for n in guesses):
+        stats["guesses"] = guesses
+    if isinstance(data.get("daily"), list):
+        stats["daily"] = [d for d in data["daily"] if isinstance(d, str)][-DAILY_KEEP:]
+    return stats, None
+
+
+def save_stats(stats, path=STATS_PATH):
+    """Write through a temporary file, so a crash mid-write can't leave half a file. Returns an error or None."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as fh:
+            json.dump(stats, fh)
+        os.replace(temp, path)
+    except OSError as e:
+        return f"stats not saved: {e.strerror or e}"
+    return None
+
+
+def record_game(stats, won, guesses, daily=None):
+    """Count a finished game. A daily word already counted today is not counted again; returns False then."""
+    if daily:
+        if daily in stats["daily"]:
+            return False
+        stats["daily"] = (stats["daily"] + [daily])[-DAILY_KEEP:]
+    stats["played"] += 1
+    if won:
+        stats["won"] += 1
+        stats["streak"] += 1
+        stats["best"] = max(stats["best"], stats["streak"])
+        stats["guesses"][guesses - 1] += 1
+    else:
+        stats["streak"] = 0
+    return True
+
+
+def stats_summary(stats):
+    rate = round(100 * stats["won"] / stats["played"]) if stats["played"] else 0
+    return f"Played {stats['played']}   Win {rate}%   Streak {stats['streak']}   Best {stats['best']}"
+
+
 def init_colors():
     """Pairs 1-3 are the tile fills, 4-6 the chrome. Falls back to 8 colours."""
     curses.start_color()
@@ -233,6 +305,7 @@ class Game:
         self.message = ""
         self.over = False
         self.won = False
+        self.recorded = False  # counted in the statistics (or deliberately not)
 
     def type_letter(self, ch):
         if len(self.typed) < WORD_LEN:
@@ -281,7 +354,36 @@ def choose_layout(h, w):
     return None
 
 
-def draw(stdscr, game, copied):
+def draw_stats(stdscr, stats, game):
+    """The whole record: totals and a bar per guess count, this game's highlighted."""
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+
+    def put(y, x, text, attr=0):
+        if 0 <= y < h and 0 <= x < w:
+            stdscr.addnstr(y, x, text, max(0, w - x - 1), attr)
+
+    title = "S T A T I S T I C S"
+    put(0, max(0, (w - len(title)) // 2), title, curses.color_pair(4) | curses.A_BOLD)
+    summary = stats_summary(stats)
+    put(2, max(0, (w - len(summary)) // 2), summary, curses.A_BOLD)
+    most = max(stats["guesses"]) or 1
+    bar_room = max(4, min(30, w - 12))
+    left = max(0, (w - bar_room - 8) // 2)
+    put(4, left, "Guesses per win", curses.color_pair(5) | curses.A_DIM)
+    this = len(game.history) if game.won and game.recorded else None
+    for n, count in enumerate(stats["guesses"], 1):
+        bar = "█" * max(1 if count else 0, round(bar_room * count / most))
+        attr = curses.color_pair(1) | curses.A_BOLD if n == this else curses.color_pair(3)
+        put(5 + n, left, f"{n} ", curses.A_BOLD)
+        put(5 + n, left + 2, bar or "▏", attr if count else curses.color_pair(5) | curses.A_DIM)
+        put(5 + n, left + 3 + len(bar), str(count), curses.A_BOLD)
+    footer = "s back   n new game   q quit"
+    put(h - 1, max(0, (w - len(footer)) // 2), footer, curses.color_pair(5) | curses.A_DIM)
+    stdscr.refresh()
+
+
+def draw(stdscr, game, copied, stats=None, note=""):
     stdscr.erase()
     h, w = stdscr.getmaxyx()
 
@@ -335,16 +437,25 @@ def draw(stdscr, game, copied):
         put(y, max(0, (w - len(game.message)) // 2), game.message, colour | curses.A_BOLD)
     y += 2
 
-    state = keyboard_state(game.history)
-    for row_i, letters in enumerate(KEY_ROWS):
-        row_w = len(letters) * 3 + (len(letters) - 1)
-        x = max(0, (w - row_w) // 2)
-        for ch in letters:
-            put(y, x, f" {ch.upper()} ", mark_attr(state.get(ch, BLANK)))
-            x += 4
-        y += 1
-        if y >= h - 1:
-            break
+    if game.over:
+        # The keyboard has nothing left to say once the game is over; the record takes its
+        # three rows, so rows_needed() is the same either way.
+        summary = (stats_summary(stats), curses.A_BOLD) if stats is not None else ("", 0)
+        hint = ("s  guess distribution", curses.color_pair(5) | curses.A_DIM) if stats is not None else ("", 0)
+        for text, attr in (summary, (note, curses.color_pair(6)), hint):
+            put(y, max(0, (w - len(text)) // 2), text, attr)
+            y += 1
+    else:
+        state = keyboard_state(game.history)
+        for letters in KEY_ROWS:
+            row_w = len(letters) * 3 + (len(letters) - 1)
+            x = max(0, (w - row_w) // 2)
+            for ch in letters:
+                put(y, x, f" {ch.upper()} ", mark_attr(state.get(ch, BLANK)))
+                x += 4
+            y += 1
+            if y >= h - 1:
+                break
 
     if game.over:
         footer = "n new game   c copy result   q quit"
@@ -364,6 +475,9 @@ def main(stdscr, args):
 
     words = load_dictionary()
     label = str(datetime.date.today()) if args.daily else "random"
+    stats, stats_error = load_stats()
+    counts = not (args.word or args.seed is not None)    # a chosen answer isn't a real game
+    note, showing_stats = "", False
 
     def new_game():
         answer = args.word or pick_answer(daily=args.daily, seed=args.seed)
@@ -373,7 +487,20 @@ def main(stdscr, args):
     copied = False
 
     while True:
-        draw(stdscr, game, copied)
+        if game.over and not game.recorded:
+            game.recorded = True
+            if stats is None:
+                note = stats_error
+            elif not counts:
+                note = "not counted: the answer was chosen with --word or --seed"
+            elif not record_game(stats, game.won, len(game.history), label if args.daily else None):
+                note = "today's word was already counted"
+            else:
+                note = save_stats(stats) or ""
+        if showing_stats and stats is not None:
+            draw_stats(stdscr, stats, game)
+        else:
+            draw(stdscr, game, copied, stats, note)
         key = stdscr.getch()
 
         if key == curses.KEY_RESIZE:
@@ -383,8 +510,10 @@ def main(stdscr, args):
         if game.over:
             if key in (ord("q"), ord("Q")):
                 return
-            if key in (ord("n"), ord("N")):
-                game, copied = new_game(), False
+            if key in (ord("s"), ord("S")):
+                showing_stats = not showing_stats
+            elif key in (ord("n"), ord("N")):
+                game, copied, note, showing_stats = new_game(), False, "", False
             elif key in (ord("c"), ord("C")):
                 text = share_text(game.history, game.won, game.label, game.hard)
                 copied = copy_to_clipboard(text)
