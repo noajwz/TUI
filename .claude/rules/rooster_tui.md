@@ -23,6 +23,12 @@ had never appeared before. Three things follow from that and are easy to undo by
   code. If meanings are ever wanted, add a dict with a fall-through to the raw code, the way
   `claude_usage_tui.py` handles limit kinds — never a bare dict lookup.
 
+**Hours**: each month ends with a `total` row, and the last shift of each ISO week carries that
+week's hours in `Row.week`, drawn right of the rule (dropped when the window is too narrow). A shift
+counts in the week it starts in, and a week spanning two months is still one week. All-day entries
+count no hours, as in the footer's grand total. `next_shift_line()` puts the shift under way, or
+the next one with a countdown, in row 1 under the title.
+
 `parse_events(text)` → `[Shift]` and `build_rows(shifts, today)` → display rows are pure, so
 month grouping, free-day gaps and the scroll target need no terminal to test. A `VEVENT` that
 fails to parse is skipped rather than fatal, for the same reason: one bad block must not blank the
