@@ -7,6 +7,9 @@ first lines into the most consistent number of fields, so the semicolon files Ex
 and other European locales open as they should, and their decimal commas (1.234,56) count as numbers.
 Encodings tried are UTF-8 (with or without a BOM), UTF-16 by its BOM, Windows-1252 and Latin-1.
 `-` reads standard input. Nothing is ever written back to the file.
+
+Excel workbooks (.xlsx) open too, one sheet at a time (S for the next): the values as Excel last
+calculated them, dates as dates. Old .xls files and password-protected workbooks don't.
 """
 
 import argparse
@@ -23,7 +26,10 @@ import sys
 import textwrap
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter
+from datetime import datetime, timedelta
 
 SAMPLE_ROWS = 2000         # rows looked at to guess column types and widths
 SNIFF_LINES = 100          # lines looked at to guess the delimiter
@@ -118,6 +124,165 @@ def decode(data, encoding=None):
     return data.decode("latin-1"), "Latin-1"
 
 
+# -- reading .xlsx --
+
+OLE_MAGIC = b"\xd0\xcf\x11\xe0"    # old .xls, and .xlsx files with a password, are OLE containers
+BUILTIN_DATES = {14: "date", 15: "date", 16: "date", 17: "date", 18: "time", 19: "time", 20: "time",
+                 21: "time", 22: "datetime", 45: "time", 46: "time", 47: "time"}
+CELL_REF = re.compile(r"([A-Z]+)(\d+)")
+
+
+def is_xlsx(data):
+    if not data.startswith(b"PK"):
+        return False
+    try:
+        return "xl/workbook.xml" in zipfile.ZipFile(io.BytesIO(data)).namelist()
+    except zipfile.BadZipFile:
+        return False
+
+
+def local(tag):
+    """A tag or attribute without its namespace: Excel and "strict" files use different ones."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def attr(el, name):
+    return next((v for k, v in el.attrib.items() if local(k) == name), None)
+
+
+def texts(el):
+    """The text of a shared or inline string, rich-text pieces joined; phonetic hints left out."""
+    out = []
+    for node in el.iter():
+        if local(node.tag) == "rPh":
+            break
+        if local(node.tag) == "t" and node.text:
+            out.append(node.text)
+    return "".join(out)
+
+
+def date_kind(code):
+    """'date', 'time' or 'datetime' for a number format, or None when it isn't one."""
+    code = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", code.lower())   # quoted text, colours and escapes
+    if "general" in code or not re.search(r"[ymdhs]", code):
+        return None
+    has_date, has_time = bool(re.search(r"[yd]", code)), bool(re.search(r"[hs]", code))
+    if not has_date and not has_time:                  # only "m": months
+        has_date = True
+    return "datetime" if has_date and has_time else "date" if has_date else "time"
+
+
+def column_index(letters):
+    n = 0
+    for ch in letters:
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def excel_date(serial, kind, base):
+    """An Excel day number as text the date parser reads: 2026-12-05, 2026-12-05 14:30 or 14:30."""
+    moment = base + timedelta(days=serial)
+    moment = moment.replace(microsecond=0) + timedelta(seconds=round(moment.microsecond / 1e6))
+    if kind == "time":
+        return moment.strftime("%H:%M:%S" if moment.second else "%H:%M")
+    if kind == "datetime" or moment.time() != datetime.min.time():
+        return moment.strftime("%Y-%m-%d %H:%M" + (":%S" if moment.second else ""))
+    return moment.strftime("%Y-%m-%d")
+
+
+def number_text(value):
+    """1234 rather than 1234.0, and 0.3 rather than 0.30000000000000004."""
+    if value == int(value) and abs(value) < 1e15:
+        return str(int(value))
+    return format(value, ".15g")
+
+
+def read_xlsx(data, sheet=None):
+    """(rows, sheet names, index of the sheet read) from an .xlsx file. `sheet` is a name, a number
+    typed by the user (from 1) or an index from S (an int, from 0)."""
+    z = zipfile.ZipFile(io.BytesIO(data))
+    names = set(z.namelist())
+    book = ET.fromstring(z.read("xl/workbook.xml"))
+    sheets = [(attr(el, "name"), attr(el, "id")) for el in book.iter() if local(el.tag) == "sheet"]
+    if not sheets:
+        raise ValueError("the workbook has no sheets")
+    base = datetime(1899, 12, 30)
+    for el in book.iter():
+        if local(el.tag) == "workbookPr" and attr(el, "date1904") in ("1", "true"):
+            base = datetime(1904, 1, 1)
+    targets = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        for rel in ET.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+            target = attr(rel, "Target") or ""
+            targets[attr(rel, "Id")] = target.lstrip("/") if target.startswith("/") else "xl/" + target
+    # A name first, so a sheet called "2024" is found by name; then a position (0 is the first).
+    found = [i for i, (name, _) in enumerate(sheets)
+             if isinstance(sheet, str) and (name or "").casefold() == sheet.casefold()]
+    if found:
+        index = found[0]
+    elif sheet is None:
+        index = 0
+    elif isinstance(sheet, int):            # S, counting from 0
+        index = sheet % len(sheets)
+    elif sheet.isdigit() and 1 <= int(sheet) <= len(sheets):   # --sheet 2, counting from 1
+        index = int(sheet) - 1
+    else:
+        raise ValueError(f"no sheet called {sheet!r}; there are " + ", ".join(n for n, _ in sheets))
+    path = targets.get(sheets[index][1]) or f"xl/worksheets/sheet{index + 1}.xml"
+
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        shared = [texts(si) for si in ET.fromstring(z.read("xl/sharedStrings.xml")) if local(si.tag) == "si"]
+    formats = []                                       # per cell style: None, 'date', 'time' or 'datetime'
+    if "xl/styles.xml" in names:
+        styles = ET.fromstring(z.read("xl/styles.xml"))
+        custom = {int(attr(f, "numFmtId")): attr(f, "formatCode") or ""
+                  for f in styles.iter() if local(f.tag) == "numFmt"}
+        for group in styles:
+            if local(group.tag) == "cellXfs":
+                for xf in group:
+                    fid = int(attr(xf, "numFmtId") or 0)
+                    formats.append(BUILTIN_DATES.get(fid) or (date_kind(custom[fid]) if fid in custom else None))
+
+    rows, row = [], {}
+    with z.open(path) as f:
+        for event, el in ET.iterparse(f, events=("end",)):
+            tag = local(el.tag)
+            if tag == "c":
+                ref = CELL_REF.match(attr(el, "r") or "")
+                col = column_index(ref[1]) if ref else (max(row) + 1 if row else 0)
+                kind = attr(el, "t") or "n"
+                v = next((x for x in el if local(x.tag) == "v"), None)
+                raw = v.text if v is not None and v.text is not None else ""
+                if kind == "s":
+                    value = shared[int(raw)] if raw.isdigit() and int(raw) < len(shared) else ""
+                elif kind == "inlineStr":
+                    value = texts(el)
+                elif kind == "b":
+                    value = "TRUE" if raw == "1" else "FALSE"
+                elif kind in ("str", "e"):
+                    value = raw                        # a formula's text result, or #DIV/0! and the like
+                elif raw:
+                    try:
+                        number = float(raw)
+                        style = int(attr(el, "s") or 0)
+                        fmt = formats[style] if style < len(formats) else None
+                        value = excel_date(number, fmt, base) if fmt and 0 <= number < 2958466 else number_text(number)
+                    except (ValueError, OverflowError):
+                        value = raw
+                else:
+                    value = ""
+                if value != "":
+                    row[col] = value
+                el.clear()
+            elif tag == "row":
+                if row:
+                    rows.append([row.get(c, "") for c in range(max(row) + 1)])
+                row = {}
+                el.clear()
+    return [r for r in rows if any(r)], [n for n, _ in sheets], index
+
+
 def sniff(text, path):
     """The delimiter that gives the most consistent number of fields over the first lines."""
     if path.lower().endswith((".tsv", ".tab")):
@@ -166,9 +331,11 @@ class Column:
 
 
 class Table:
-    def __init__(self, path, data=None, delimiter=None, encoding=None, header=None):
+    def __init__(self, path, data=None, delimiter=None, encoding=None, header=None, sheet=None):
         self.path, self.data = path, data
         self.forced = delimiter, encoding, header
+        self.sheet = sheet                  # for a workbook: a name or index, None for the first
+        self.sheets = []
         self.load()
 
     @property
@@ -183,17 +350,36 @@ class Table:
             with open(self.path, "rb") as f:
                 data = f.read()
         self.bytes = len(data)
-        text, self.encoding = decode(data, encoding)
-        self.delimiter = delimiter or sniff(text, self.path)
-        rows = [r for r in csv.reader(io.StringIO(text, newline=""), delimiter=self.delimiter) if r]
+        if data.startswith(OLE_MAGIC):
+            raise ValueError("this is an old .xls workbook or one with a password, which can't be read;"
+                             " save it as .xlsx (without a password) or as .csv")
+        if data.startswith(b"PK\x03\x04") and not is_xlsx(data):
+            raise ValueError("this is a zip file but not an .xlsx workbook (a .docx, .ods or plain zip?)")
+        if is_xlsx(data):
+            rows, self.sheets, index = read_xlsx(data, self.sheet)
+            self.sheet = index
+            self.encoding = "xlsx"
+            self.delimiter = ","           # what copying a row and exporting use; xlsx numbers have dots
+        else:
+            text, self.encoding = decode(data, encoding)
+            self.delimiter = delimiter or sniff(text, self.path)
+            rows = [r for r in csv.reader(io.StringIO(text, newline=""), delimiter=self.delimiter) if r]
         lengths = Counter(len(r) for r in rows)
         self.ragged = len(rows) - lengths.most_common(1)[0][1] if rows else 0
+        if self.sheets:
+            self.ragged = 0                 # Excel ends a row at its last filled cell: short rows are normal
         self.ncols = max(lengths, default=0)
         for r in rows:
             if len(r) < self.ncols:
                 r.extend([""] * (self.ncols - len(r)))
         self.all = rows
         self.set_header(self.guess_header() if header is None else header)
+
+    def describe(self):
+        """How the file was read, for the title: 'semicolon · UTF-8' or 'xlsx · Sheet2 (2/3)'."""
+        if self.sheets:
+            return f"xlsx · {self.sheets[self.sheet]} ({self.sheet + 1}/{len(self.sheets)})"
+        return f"{DELIM_NAMES.get(self.delimiter, repr(self.delimiter))} · {self.encoding}"
 
     def set_header(self, header):
         self.header = header
@@ -430,6 +616,7 @@ HELP = [
     ("p", "pin columns up to the cursor so they stay put when scrolling sideways"),
     ("x  X", "hide the column, show every column again"),
     ("H", "first row is the header, or data"),
+    ("S", "next sheet, in an .xlsx workbook"),
     ("Finding", None),
     ("/  n N", "search every cell, next and previous match"),
     ("f", "filter on the column: text, =exact, !not, ~regex, >n, <=n, = (empty)"),
@@ -556,7 +743,7 @@ class App:
         t = self.table
         self.put(0, 0, " CSV ", curses.color_pair(1) | curses.A_BOLD)
         shown_rows = f"{len(self.view):,} of {len(t.rows):,} rows" if len(self.view) != len(t.rows) else f"{len(t.rows):,} rows"
-        info = (f"{shown_rows} × {t.ncols} cols · {DELIM_NAMES.get(t.delimiter, repr(t.delimiter))} · {t.encoding}"
+        info = (f"{shown_rows} × {t.ncols} cols · {t.describe()}"
                 + (f" · {t.ragged:,} ragged" if t.ragged else "") + f" · {fmt_size(t.bytes)}")
         if cwidth(info) > w - 20:
             info = shown_rows
@@ -896,11 +1083,26 @@ class App:
             return
         try:
             self.table.load()
-        except (OSError, csv.Error) as e:
+        except (OSError, csv.Error, ValueError, zipfile.BadZipFile, ET.ParseError) as e:
             self.say(f"couldn't read: {e}", curses.color_pair(4))
             return
         self.after_reshape()
         self.say(f"read again: {len(self.table.rows):,} rows")
+
+    def next_sheet(self):
+        t = self.table
+        if len(t.sheets) < 2:
+            self.say("only one sheet" if t.sheets else "S is for workbooks with more than one sheet")
+            return
+        t.sheet = (t.sheet + 1) % len(t.sheets)
+        t.forced = (t.forced[0], t.forced[1], None)     # each sheet gets its own header guess
+        try:
+            t.load()
+        except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError) as e:
+            self.say(f"couldn't read that sheet: {e}", curses.color_pair(4))
+            return
+        self.after_reshape()
+        self.say(f"sheet {t.sheet + 1} of {len(t.sheets)}: {t.sheets[t.sheet]}")
 
     def toggle_header(self):
         t = self.table
@@ -1055,6 +1257,8 @@ class App:
             self.reload()
         elif ch == ord("H"):
             self.toggle_header()
+        elif ch == ord("S"):
+            self.next_sheet()
         return True
 
 
@@ -1082,7 +1286,7 @@ def print_once(table):
     bold, dim, reset = ("\033[1m", "\033[2m", "\033[0m") if tty else ("", "", "")
     t = table
     print(f"{bold}{t.name}{reset}  {dim}{plural(len(t.rows), 'row')} × {plural(t.ncols, 'column')} · "
-          f"{DELIM_NAMES.get(t.delimiter, repr(t.delimiter))} · {t.encoding} · "
+          f"{t.describe()} · "
           f"{'header row' if t.header else 'no header row'}"
           + (f" · {t.ragged:,} ragged rows" if t.ragged else "") + f" · {fmt_size(t.bytes)}{reset}")
     if not t.ncols:
@@ -1106,8 +1310,9 @@ def print_once(table):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Browse a CSV or TSV file in the terminal: sort, search, filter, column statistics.")
+        description="Browse a CSV, TSV or .xlsx file in the terminal: sort, search, filter, column statistics.")
     parser.add_argument("path", help="the file, or - for standard input")
+    parser.add_argument("--sheet", help="for an .xlsx workbook: the sheet to open, by name or number (1 is the first)")
     parser.add_argument("-d", "--delimiter", help="field delimiter (default: guessed); 'tab' for a tab")
     parser.add_argument("--encoding", help="text encoding (default: guessed — UTF-8, UTF-16, Windows-1252, Latin-1)")
     head = parser.add_mutually_exclusive_group()
@@ -1127,8 +1332,9 @@ def main():
     if data is None and os.path.getsize(path) > 20_000_000 and sys.stderr.isatty():
         print(f"reading {fmt_size(os.path.getsize(path))}…", file=sys.stderr)
     try:
-        table = Table(path, data, delimiter, args.encoding, args.header)
-    except (OSError, csv.Error, LookupError) as e:
+        sheet = args.sheet
+        table = Table(path, data, delimiter, args.encoding, args.header, sheet)
+    except (OSError, csv.Error, LookupError, ValueError, zipfile.BadZipFile, ET.ParseError) as e:
         parser.error(f"couldn't read {args.path}: {e}")
     if args.once:
         raise SystemExit(print_once(table))

@@ -44,7 +44,7 @@ script runs on its own with `python3`.
 | `file_tool_tui.py` | Duplicate files and bulk renaming — duplicates found by size and hash with one copy of each always kept, and renames by find and replace, regex, a numbering template, case and extension, previewed with conflicts before anything changes, and undoable |
 | `folder_watch_tui.py` | Watches a folder for changes — files created, deleted, modified and renamed below it, as a live log with an activity strip |
 | `test_watch_tui.py` | Reruns a Python project's tests on every save (unittest or pytest) — failures first, tracebacks a key away, rerun only what failed, jump to the line in your editor |
-| `csv_tui.py` | CSV and TSV files as a spreadsheet — sort, search, filter, one record at a time, statistics per column; guesses the delimiter and encoding, Dutch Excel exports included |
+| `csv_tui.py` | CSV, TSV and Excel `.xlsx` files as a spreadsheet — sort, search, filter, one record at a time, statistics per column; guesses the delimiter and encoding, Dutch Excel exports included, and reads workbooks sheet by sheet |
 | `md_tui.py` | Markdown reader — tables, code, quotes and footnotes rendered, links followable between files, contents, search, and a live redraw while you edit |
 | `url_tui.py` | Takes a URL apart and explains each piece — the real domain, tracking parameters, secrets, look-alike letters, links hidden inside links — with a clean copy and the redirect chain on request |
 | `unit_tui.py` | Unit converter you type at — `5 ft 11 in to cm`, `1 cup flour to g`, `8 L/100km to mpg`, `100 usd to eur` — with compound units, arithmetic and a live table of every unit of the kind |
