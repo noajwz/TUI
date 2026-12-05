@@ -53,7 +53,7 @@ script runs on its own with `python3`.
 | `typing_tui.py` | Typing speed test — timed or word-count runs, WPM, accuracy, a per-second chart and personal bests |
 | `wordle_tui.py` | Wordle — six tries at a five-letter word, with hard mode, a shareable grid, and statistics and streaks kept between games |
 | `minesweeper_tui.py` | Minesweeper — three levels or a custom board, safe first dig, chording, mouse support |
-| `pokemon_types_tui.py` | Pokémon type calculator — weaknesses of any type pair, move coverage, and the full chart |
+| `pokemon_types_tui.py` | Pokémon type calculator — weaknesses of any type pair or any Pokémon by name (with abilities that change them), move coverage, and the full chart |
 | `tictactoe.py` | Tic-tac-toe, two players or against an unbeatable AI |
 
 `man ./termimage.1` documents the image viewer.
