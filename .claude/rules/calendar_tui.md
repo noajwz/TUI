@@ -25,7 +25,14 @@ access), granted to the terminal app; a session with no GUI to show the dialog i
   sits over the neighbours' lines), and its number is yellow; today keeps its red number, so the two
   never look alike. The last row's frame closes one line up, as the footer takes the grid's last line.
 - **Arrows keep to the view** (`step()`): in the month view they never leave the month, in the year
-  view never the year, and say so at the edge; `[ ]` (`shift()`) is how to move on. The week view
+  view never the year, and say so at the edge; `shift()` is how to move on, on `[ ]`, `n`/`p` (as in
+  Google Calendar), Shift+←/→ (`KEY_SLEFT`/`KEY_SRIGHT`) and PgUp/PgDn.
+- **Raw key sequences are read by `escape()`.** A terminal whose description lacks a key (Shift+arrows
+  in tmux without settings, or over SSH) sends Esc `[1;2C` as plain characters, and the `[` used to
+  count as "previous month": Shift+→ went backwards. After an Esc, `run()` reads what follows without
+  waiting: `ESCAPE_KEYS` turns known sequences into their key, unknown ones are dropped, and an Esc
+  followed by an ordinary key is Esc with that key put back (`unget_wch`). A test harness that calls
+  `run_curses` directly must set `ESCDELAY=25` itself (`main()` does), or every Esc waits a second. The week view
   moves freely.
 - **The year view** (`y`) is weeks across and weekdays down, like a contribution graph, each day
   shaded by its event count (`YEAR_LEVELS`: 256-colour greens, or ░▒▓█ without). There ←→ move a

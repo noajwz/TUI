@@ -50,6 +50,11 @@ DETAIL_MIN_HEIGHT = 18
 DETAIL_HEIGHT = 7
 
 VIEWS = ("month", "week", "agenda", "year")
+# Raw key sequences, after the Esc, for terminals whose description doesn't name these keys.
+ESCAPE_KEYS = {"[1;2C": curses.KEY_SRIGHT, "[1;2D": curses.KEY_SLEFT, "[c": curses.KEY_SRIGHT,
+               "[d": curses.KEY_SLEFT, "[C": curses.KEY_RIGHT, "[D": curses.KEY_LEFT,
+               "[A": curses.KEY_UP, "[B": curses.KEY_DOWN, "OC": curses.KEY_RIGHT, "OD": curses.KEY_LEFT,
+               "OA": curses.KEY_UP, "OB": curses.KEY_DOWN}
 # The year view's shading by events per day: (at least this many, 256-colour, fallback character)
 YEAR_LEVELS = ((1, 22, "░"), (2, 28, "▒"), (4, 34, "▓"), (6, 40, "█"))
 
@@ -103,7 +108,8 @@ HELP = """\
 Moving                       Views
   h l  ← →    day              m       month
   j k  ↑ ↓    week             w       week
-  [ ]         month / week     a  ⏎    agenda (from the selected day)
+  [ ]  n p    month / week     a  ⏎    agenda (from the selected day)
+  ⇧← ⇧→       the same
   t           today            y       year
   g           go to a date     Tab     next view
                                Esc     back from the agenda or year
@@ -114,7 +120,7 @@ In the agenda               Other
   Home End    ends             r       reload
                                ?       this help     q  quit
 
-In the month view the arrows stay in the month: [ ] go to the next.
+In the month view the arrows stay in the month: [ ], n p or ⇧← ⇧→ go to the next.
 In the year view ←→ move a week, ↑↓ a day, [ ] a year, ⏎ opens the month.
 
 Go to: today  tom  fri  +3  -2w  +1m  5-11  25/12/27  2026-12-25  dec  march 2027
@@ -1055,11 +1061,11 @@ class App:
             put(self.stdscr, y, 1, text, attr, w - 2)
             return
         if self.view == "agenda":
-            hints = "↑↓ event  [ ] month  t today  m w month/week  Esc back  g go to  c calendars  / search  ? help  q quit"
+            hints = "↑↓ event  ⇧←→ month  t today  m w month/week  Esc back  g go to  c calendars  / search  ? help  q quit"
         elif self.view == "year":
-            hints = "←→ week  ↑↓ day  [ ] year  ⏎ month  t today  m w a views  Esc back  / search  ? help  q quit"
+            hints = "←→ week  ↑↓ day  ⇧←→ year  ⏎ month  t today  m w a views  Esc back  / search  ? help  q quit"
         else:
-            hints = "←→ day  ↑↓ week  [ ] move  t today  m w a y views  ⏎ agenda  g go to  c calendars  / search  ? help  q quit"
+            hints = "←→ day  ↑↓ week  ⇧←→ n p move  t today  m w a y views  ⏎ agenda  g go to  c calendars  / search  ? help  q quit"
         put(self.stdscr, y, 1, hints, curses.A_DIM, w - 2)
 
     # ---------------------------------------------------------- input
@@ -1277,10 +1283,10 @@ class App:
         arrow can't carry you off it by accident; [ and ] are for that."""
         target = self.day + timedelta(days=days)
         if self.view == "month" and (target.year, target.month) != (self.day.year, self.day.month):
-            self.say("That's the edge of the month: [ ] go to the next one")
+            self.say("That's the edge of the month: ⇧← ⇧→ (or p n, [ ]) change the month")
             return
         if self.view == "year" and target.year != self.day.year:
-            self.say("That's the edge of the year: [ ] go to the next one")
+            self.say("That's the edge of the year: ⇧← ⇧→ (or p n, [ ]) change the year")
             return
         self.go(target)
 
@@ -1314,9 +1320,9 @@ class App:
             self.move_cursor(-len(self.agenda()))
         elif ch == curses.KEY_END and agenda:
             self.move_cursor(len(self.agenda()))
-        elif ch == "]":
+        elif ch in ("]", "n", curses.KEY_SRIGHT):     # the next month (week, year); n/p as Google Calendar
             self.shift(1)
-        elif ch == "[":
+        elif ch in ("[", "p", curses.KEY_SLEFT):
             self.shift(-1)
         elif ch == "t":
             self.go(date.today())
@@ -1358,6 +1364,36 @@ class App:
             self.show_help()
         return True
 
+    def escape(self):
+        """What follows an Esc. A terminal whose description lacks a key (Shift+arrows in tmux or
+        over SSH) sends the raw sequence, and its "[" would otherwise count as a key of its own:
+        Shift+→ went to the previous month. Known sequences become their key, unknown ones are
+        dropped, and a lone Esc stays Esc (with what was typed after it put back)."""
+        s = self.stdscr
+        s.nodelay(True)
+        seq = ""
+        try:
+            while len(seq) < 8:
+                try:
+                    c = s.get_wch()
+                except curses.error:
+                    break
+                if not isinstance(c, str):
+                    curses.ungetch(c)
+                    break
+                seq += c
+                if seq[0] not in "[O" or c.isalpha() or c == "~":
+                    break
+        finally:
+            s.nodelay(False)
+            s.timeout(1000)
+        if not seq:
+            return "\x1b"
+        if seq[0] not in "[O":                  # Esc, then an ordinary key
+            curses.unget_wch(seq)
+            return "\x1b"
+        return ESCAPE_KEYS.get(seq)             # None: a sequence with no meaning here
+
     def run(self):
         self.stdscr.timeout(1000)
         while True:
@@ -1366,6 +1402,10 @@ class App:
                 ch = self.stdscr.get_wch()
             except curses.error:
                 ch = None
+            if ch == "\x1b":
+                ch = self.escape()
+                if ch is None:
+                    continue
             if ch is None:
                 if time.monotonic() - self.loaded_at >= REFRESH_SECONDS:
                     self.fetch(*self.loaded, quiet=True)
