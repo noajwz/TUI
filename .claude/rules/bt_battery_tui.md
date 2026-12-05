@@ -19,7 +19,12 @@ Each is run through `run()`, which returns `(stdout, error)` and never raises.
   MX Master reports only there). It has no addresses, so it's matched by `name_key()`, the name
   reduced to ASCII letters and digits, because pmset mangles a curly apostrophe into a byte that
   isn't UTF-8 (`run()` decodes with `errors="replace"` for that reason). An accessory with a level
-  that isn't in the Bluetooth list (a USB receiver's mouse) is added to the connected devices.
+  that isn't in the Bluetooth list (a USB receiver's mouse) is added to the connected devices, unless its
+  name starts with a connected device's that already has levels: pmset lists AirPods and
+  "AirPods Pro Case" separately, and the case is already one of the AirPods' rows. pmset's
+  mangled apostrophe is shown as ’ in those names. The iPhone isn't in pmset or ioreg at all;
+  macOS gets its level through iCloud, out of reach. Over USB, `ideviceinfo` (libimobiledevice)
+  could read it, which would be the first non-built-in tool here.
 - **`pmset -g batt`** gives the Mac's battery; a desktop Mac has none and the section is left out.
   `0:00 remaining` and `(no estimate)` mean no estimate, not empty.
 - macOS keeps no level for a device that isn't connected, so those are only listed by name, on
