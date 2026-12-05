@@ -49,7 +49,9 @@ TIMES_MIN = 16               # cell width from which month cells show start time
 DETAIL_MIN_HEIGHT = 18
 DETAIL_HEIGHT = 7
 
-VIEWS = ("month", "week", "agenda")
+VIEWS = ("month", "week", "agenda", "year")
+# The year view's shading by events per day: (at least this many, 256-colour, fallback character)
+YEAR_LEVELS = ((1, 22, "░"), (2, 28, "▒"), (4, 34, "▓"), (6, 40, "█"))
 
 RELATIVE_DAYS = {
     "today": 0, "tod": 0, "vandaag": 0,
@@ -102,14 +104,18 @@ Moving                       Views
   h l  ← →    day              m       month
   j k  ↑ ↓    week             w       week
   [ ]         month / week     a  ⏎    agenda (from the selected day)
-  t           today            Tab     next view
-  g           go to a date     Esc     back from the agenda
+  t           today            y       year
+  g           go to a date     Tab     next view
+                               Esc     back from the agenda or year
 
 In the agenda               Other
   j k  ↑ ↓    event            c       show / hide calendars
   PgUp PgDn   page             /       search titles, places, notes
   Home End    ends             r       reload
                                ?       this help     q  quit
+
+In the month view the arrows stay in the month: [ ] go to the next.
+In the year view ←→ move a week, ↑↓ a day, [ ] a year, ⏎ opens the month.
 
 Go to: today  tom  fri  +3  -2w  +1m  5-11  25/12/27  2026-12-25  dec  march 2027
        Dutch works too: morgen, vr, overmorgen, mrt."""
@@ -615,6 +621,8 @@ class App:
         if self.view == "week":
             start = week_start(self.day)
             return start, start + timedelta(days=7)
+        if self.view == "year":
+            return date(self.day.year, 1, 1), date(self.day.year + 1, 1, 1)
         return self.agenda_span()
 
     def agenda_span(self):
@@ -666,6 +674,8 @@ class App:
         self.draw_header(w)
         if self.view == "agenda":
             self.draw_agenda(1, h - 1, w)
+        elif self.view == "year":
+            self.draw_year(1, h - 1, w)
         else:
             pane = DAY_PANE_WIDTH if w >= DAY_PANE_MIN else 0
             gw = w - pane - 1 if pane else w
@@ -690,6 +700,8 @@ class App:
             start = week_start(self.day)
             end = start + timedelta(days=6)
             title = f"Week {start.isocalendar()[1]} · {short_day(start, today)} – {short_day(end, today)}"
+        elif self.view == "year":
+            title = f"{self.day.year}"
         else:
             title = f"Agenda · {long_day(self.day, today)}"
         title = f" ▦ Calendar · {title}"
@@ -719,13 +731,36 @@ class App:
             for i, d in enumerate(week):
                 outside = month is not None and d.month != month
                 self.draw_cell(d, ys[j], ys[j + 1], xs[i], xs[i + 1], i > 0, j > 0, outside, times)
+        for j, week in enumerate(weeks):        # the selected day framed, over its neighbours' lines
+            if self.day in week:
+                i = week.index(self.day)
+                self.draw_frame(ys[j], min(ys[j + 1], bottom - 1), xs[i], min(xs[i + 1], width - 1))
+
+    def draw_frame(self, y0, y1, x0, x1):
+        """A heavy coloured box around the selected cell, so it can't be mistaken for today."""
+        s = self.stdscr
+        attr = self.pair(curses.COLOR_YELLOW) | curses.A_BOLD
+        if x1 - x0 < 2 or y1 - y0 < 1:
+            return
+        put(s, y0, x0, "┏", attr)
+        put(s, y0, x1, "┓", attr)
+        put(s, y1, x0, "┗" + "━" * (x1 - x0 - 1) + "┛", attr)
+        for y in range(y0 + 1, y1):
+            put(s, y, x0, "┃", attr)
+            put(s, y, x1, "┃", attr)
+        # The top edge keeps the day's number; only the stretches beside it turn heavy.
+        label_end = x0 + 1 + text_width(f" {self.day.day} {MONTH_NAMES[self.day.month - 1]} "
+                                         if self.day.day == 1 else f" {self.day.day} ")
+        put(s, y0, x0 + 1, "━", attr)
+        if label_end < x1:
+            put(s, y0, label_end, "━" * (x1 - label_end), attr)
 
     def draw_cell(self, d, y0, y1, x0, x1, left_rule, top_rule, outside, times):
         s = self.stdscr
         today = date.today()
         chosen = d == self.day
         cw = x1 - x0
-        put(s, y0, x0, ("━" if chosen else "─") * cw, curses.A_BOLD if chosen else curses.A_DIM)
+        put(s, y0, x0, "─" * cw, curses.A_DIM)       # the selected day's frame is drawn later
         if left_rule:
             put(s, y0, x0, "┼" if top_rule else "┬", curses.A_DIM)
             for y in range(y0 + 1, y1):
@@ -739,7 +774,7 @@ class App:
         if d == today:
             attr = self.pair(curses.COLOR_RED) | curses.A_REVERSE | curses.A_BOLD
         elif chosen:
-            attr = curses.A_REVERSE | curses.A_BOLD
+            attr = self.pair(curses.COLOR_YELLOW) | curses.A_REVERSE | curses.A_BOLD
         else:
             attr = curses.A_DIM if outside else curses.A_BOLD
         put(s, y0, x0 + 1, label, attr, cw - 1)
@@ -797,6 +832,88 @@ class App:
             if e.location:
                 put(s, y + len(title) + 1, x + 1, one_line(e.location), curses.A_DIM, width - 1)
             y += block + (y + block < bottom)
+
+    def year_columns(self):
+        """The weeks of the selected year as lists of seven days, Monday first."""
+        first, last = date(self.day.year, 1, 1), date(self.day.year, 12, 31)
+        start = week_start(first)
+        return [[start + timedelta(days=7 * c + r) for r in range(7)]
+                for c in range((last - start).days // 7 + 1)]
+
+    def year_cell(self, count):
+        """(text, attr) for a day with `count` events, darker green for busier days."""
+        level = next((lv for lv in reversed(YEAR_LEVELS) if count >= lv[0]), None)
+        if level is None:
+            return "·", curses.A_DIM
+        if curses.has_colors() and curses.COLORS >= 256:
+            return "■", self.pair(level[1]) | curses.A_BOLD
+        return level[2], curses.A_BOLD
+
+    def draw_year(self, top, bottom, w):
+        """The year as a grid of days, weeks across and weekdays down, shaded by how busy each is."""
+        s = self.stdscr
+        today = date.today()
+        weeks = self.year_columns()
+        label = 4 if w >= 4 + len(weeks) + 2 else 0
+        cw = 2 if label + 2 * len(weeks) <= w - 2 else 1
+        x0 = max(1, (w - label - cw * len(weeks)) // 2)
+        y = top + 1
+        # Month names over the week that holds their first day.
+        for c, week in enumerate(weeks):
+            first = next((d for d in week if d.day == 1 and d.year == self.day.year), None)
+            if first:
+                put(s, y, x0 + label + c * cw, MONTH_NAMES[first.month - 1], curses.A_DIM)
+        for r in range(7):
+            if label and r in (0, 2, 4):
+                put(s, y + 1 + r, x0, DAY_NAMES[r], curses.A_DIM)
+            for c, week in enumerate(weeks):
+                d = week[r]
+                if d.year != self.day.year:
+                    continue
+                text, attr = self.year_cell(len(self.by_day.get(d, [])))
+                if d == today:
+                    attr = self.pair(curses.COLOR_RED) | curses.A_BOLD
+                    text = "■" if text != "·" else "▪"
+                if d == self.day:
+                    attr = self.pair(curses.COLOR_YELLOW) | curses.A_REVERSE | curses.A_BOLD
+                put(s, y + 1 + r, x0 + label + c * cw, text, attr)
+        y += 9
+        # The legend, and what the year holds.
+        x = x0 + label
+        x += put(s, y, x, "less ", curses.A_DIM)
+        for n in (0, 1, 2, 4, 6):
+            text, attr = self.year_cell(n)
+            x += put(s, y, x, text + " ", attr)
+        x += put(s, y, x, "more", curses.A_DIM)
+        put(s, y, x + 3, "today", self.pair(curses.COLOR_RED) | curses.A_BOLD)
+        days = {d: len(evs) for d, evs in self.by_day.items() if d.year == self.day.year}
+        total = len({e.id + str(e.start) for d, evs in self.by_day.items() if d.year == self.day.year for e in evs})
+        bits = [f"{total} event{'s' if total != 1 else ''}"]
+        if days:
+            busiest = max(days, key=lambda d: (days[d], -d.toordinal()))
+            bits.append(f"busiest day {short_day(busiest, today)} ({days[busiest]})")
+            weeks_count = {}
+            for d, n in days.items():
+                weeks_count[d.isocalendar()[1]] = weeks_count.get(d.isocalendar()[1], 0) + n
+            wk = max(weeks_count, key=lambda k: (weeks_count[k], -k))
+            bits.append(f"busiest week {wk} ({weeks_count[wk]})")
+        put(s, y + 1, x0 + label, "  ·  ".join(bits), curses.A_DIM, w - x0 - label - 1)
+        # The selected day's events under it.
+        y += 3
+        put(s, y, x0 + label, long_day(self.day, today), curses.A_BOLD, w - x0 - label - 1)
+        evs = self.by_day.get(self.day, [])
+        if not evs:
+            put(s, y + 1, x0 + label, "No events." if not self.query else "No matches.", curses.A_DIM)
+        for k, e in enumerate(evs):
+            if y + 1 + k >= bottom:
+                break
+            if y + 2 + k >= bottom and k < len(evs) - 1:
+                put(s, y + 1 + k, x0 + label, f"+{len(evs) - k} more", curses.A_DIM)
+                break
+            put(s, y + 1 + k, x0 + label, "●", self.cal_attr(e.calendar))
+            when = span_text(e, self.day)
+            put(s, y + 1 + k, x0 + label + 2, f"{when:<11}", curses.A_DIM)
+            put(s, y + 1 + k, x0 + label + 14, one_line(e.title), 0, w - x0 - label - 15)
 
     def draw_day_pane(self, x, top, bottom, width):
         s = self.stdscr
@@ -939,8 +1056,10 @@ class App:
             return
         if self.view == "agenda":
             hints = "↑↓ event  [ ] month  t today  m w month/week  Esc back  g go to  c calendars  / search  ? help  q quit"
+        elif self.view == "year":
+            hints = "←→ week  ↑↓ day  [ ] year  ⏎ month  t today  m w a views  Esc back  / search  ? help  q quit"
         else:
-            hints = "←→ day  ↑↓ week  [ ] move  t today  m w a views  ⏎ agenda  g go to  c calendars  / search  ? help  q quit"
+            hints = "←→ day  ↑↓ week  [ ] move  t today  m w a y views  ⏎ agenda  g go to  c calendars  / search  ? help  q quit"
         put(self.stdscr, y, 1, hints, curses.A_DIM, w - 2)
 
     # ---------------------------------------------------------- input
@@ -1148,8 +1267,22 @@ class App:
         """[ and ]: a month back or on (a week, in the week view)."""
         if self.view == "week":
             self.go(self.day + timedelta(days=7 * step))
+        elif self.view == "year":
+            self.go(add_months(self.day, 12 * step))
         else:
             self.go(add_months(self.day, step))
+
+    def step(self, days):
+        """Arrow keys. The month view keeps to its month and the year view to its year, so an
+        arrow can't carry you off it by accident; [ and ] are for that."""
+        target = self.day + timedelta(days=days)
+        if self.view == "month" and (target.year, target.month) != (self.day.year, self.day.month):
+            self.say("That's the edge of the month: [ ] go to the next one")
+            return
+        if self.view == "year" and target.year != self.day.year:
+            self.say("That's the edge of the year: [ ] go to the next one")
+            return
+        self.go(target)
 
     # ---------------------------------------------------------- loop
 
@@ -1162,16 +1295,17 @@ class App:
         agenda = self.view == "agenda"
         page = max(1, self.stdscr.getmaxyx()[0] - DETAIL_HEIGHT - 4)
 
+        year = self.view == "year"              # weeks run across there, days down
         if ch in ("j", curses.KEY_DOWN):
-            self.move_cursor(1) if agenda else self.go(self.day + timedelta(days=7))
+            self.move_cursor(1) if agenda else self.step(1 if year else 7)
         elif ch in ("k", curses.KEY_UP):
-            self.move_cursor(-1) if agenda else self.go(self.day - timedelta(days=7))
+            self.move_cursor(-1) if agenda else self.step(-1 if year else -7)
         elif ch in ("l", curses.KEY_RIGHT):
             if not agenda:
-                self.go(self.day + timedelta(days=1))
+                self.step(7 if year else 1)
         elif ch in ("h", curses.KEY_LEFT):
             if not agenda:
-                self.go(self.day - timedelta(days=1))
+                self.step(-7 if year else -1)
         elif ch == curses.KEY_NPAGE:
             self.move_cursor(page) if agenda else self.shift(1)
         elif ch == curses.KEY_PPAGE:
@@ -1190,6 +1324,12 @@ class App:
             self.view = "month"
         elif ch == "w":
             self.view = "week"
+        elif ch == "y":
+            if not year:
+                self.back = self.view if self.view != "agenda" else "month"
+            self.view = "year"
+        elif ch in ("\n", "\r", curses.KEY_ENTER) and year:
+            self.view = "month"                 # into the month of the day picked on the year
         elif ch in ("a", "\n", "\r", curses.KEY_ENTER):
             if not agenda:
                 self.open_agenda()
@@ -1203,8 +1343,8 @@ class App:
             if self.query:
                 self.query = ""
                 self.reindex()
-            elif agenda:
-                self.view = self.back
+            elif agenda or year:
+                self.view = self.back if self.back != "year" else "month"
         elif ch == "g":
             self.goto()
         elif ch == "c":
