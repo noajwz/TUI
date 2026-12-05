@@ -5,8 +5,8 @@ paths:
 
 # calendar_tui.py
 
-Apple Calendar, **read-only**: a month grid, a week, or an agenda, from every account the Calendar
-app shows. It talks to EventKit through the same embedded-Swift-helper arrangement as
+Apple Calendar, **read-only**: a month grid, a week, an agenda, or the year, from every account the
+Calendar app shows. It talks to EventKit through the same embedded-Swift-helper arrangement as
 `reminders_tui.py` (compiled into `~/Library/Caches/calendar_tui/ekhelper-<hash>`, `--rebuild` to
 force it), but the helper does one thing only: it reads `{"from": [y, m, d], "to": [y, m, d]}` on
 stdin and answers every calendar plus each event occurrence overlapping that range. EventKit expands
@@ -21,6 +21,16 @@ access), granted to the terminal app; a session with no GUI to show the dialog i
 - **An event's last day is `(end - 1 minute).date()`**, so one ending at midnight doesn't spill into
   the next day. EventKit ends a one-day all-day event at 23:59:59 of that day; that works too.
   `index_by_day()` puts multi-day events on every day they cover.
+- **The selected day is framed** (`draw_frame`, a heavy yellow box drawn after all the cells so it
+  sits over the neighbours' lines), and its number is yellow; today keeps its red number, so the two
+  never look alike. The last row's frame closes one line up, as the footer takes the grid's last line.
+- **Arrows keep to the view** (`step()`): in the month view they never leave the month, in the year
+  view never the year, and say so at the edge; `[ ]` (`shift()`) is how to move on. The week view
+  moves freely.
+- **The year view** (`y`) is weeks across and weekdays down, like a contribution graph, each day
+  shaded by its event count (`YEAR_LEVELS`: 256-colour greens, or ░▒▓█ without). There ←→ move a
+  week and ↑↓ a day, ⏎ opens that month, Esc goes back. It counts what `by_day` holds, so hidden
+  calendars and the search filter apply to it too. `needed()` makes it load the whole year.
 - Hidden calendars (`c`) and the search filter (`/`) apply through `reindex()`, which rebuilds
   `by_day`; everything draws from that. Both last for the session only.
 
@@ -29,4 +39,6 @@ and the `*_text`/`format_when` helpers are pure. For the curses half, import the
 `call_helper` with a fake `(path, start, end) -> (data, None)` and call
 `curses.wrapper(ct.run_curses, "fake", data, loaded)` in a tmux pane. Check 56×14 (the minimum),
 80×24, and something wide like 300×90, where month cells start showing times (`TIMES_MIN`) and the
-agenda adds a place column.
+agenda adds a place column. A year of random events makes the year view worth looking at; check the
+month edge (`k` from the first week, `l` from the last day), the frame in the week view, `y`, ⏎ and
+Esc from the year, and the year at 56×14 (its weekday labels go first).
