@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Terminal UI Minesweeper: clear the field without stepping on a mine."""
+"""Terminal UI Minesweeper: clear the field without stepping on a mine.
+
+The fastest time on each standard level, and how many games were played and won there, are kept
+in a small file outside the repository (RECORDS_PATH).
+"""
 
 import argparse
 import curses
+import datetime
+import json
+import os
 import random
 import time
 
@@ -15,6 +22,8 @@ LEVELS = {
 LEVEL_NAMES = {name.lower(): key for key, (name, *_) in LEVELS.items()}
 
 TICK_MS = 250  # how often the clock repaints while waiting for a key
+RECORDS_PATH = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                            "minesweeper_tui.json")
 
 # Columns per cell, roomiest first. draw() takes the first that fits, so Expert
 # still plays in an 80-column window, just more tightly packed.
@@ -77,9 +86,13 @@ class Board:
         return self.n_mines - len(self.flags)
 
     def elapsed(self):
+        return int(self.seconds())
+
+    def seconds(self):
+        """The exact time, which decides a best time that would tie in whole seconds."""
         if self.started is None:
-            return 0
-        return int((self.finished or time.monotonic()) - self.started)
+            return 0.0
+        return (self.finished or time.monotonic()) - self.started
 
     def place_mines(self, safe):
         """Lay the mines after the first dig, keeping it and (room allowing) its ring clear."""
@@ -137,6 +150,53 @@ class Board:
         self.finished = time.monotonic()
 
 
+# ---------------------------------------------------------------- records
+
+
+def load_records(path=RECORDS_PATH):
+    """(records, error). Missing is a fresh start; unreadable is reported and never overwritten."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return None, f"records not saved: can't read {path} ({e.__class__.__name__})"
+    return (data if isinstance(data, dict) else {}), None
+
+
+def save_records(records, path=RECORDS_PATH):
+    """Write through a temporary file. Returns an error message, or None."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(records, fh, indent=1)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        return f"records not saved: {e.strerror or e}"
+    return None
+
+
+def record_game(records, level, won, seconds, today=None):
+    """Count a finished game on a level. Returns True when it's a new best time."""
+    entry = records.setdefault(level, {})
+    entry["played"] = entry.get("played", 0) + 1
+    if not won:
+        return False
+    entry["won"] = entry.get("won", 0) + 1
+    best = entry.get("best")
+    if isinstance(best, (int, float)) and best <= seconds:
+        return False
+    entry["best"] = round(seconds, 1)
+    entry["date"] = str(today or datetime.date.today())
+    return True
+
+
+def best_time(records, level):
+    best = (records or {}).get(level, {}).get("best")
+    return best if isinstance(best, (int, float)) else None
+
+
 def init_colors():
     if not curses.has_colors():
         return
@@ -191,7 +251,7 @@ def box_width(cols, cell_w):
     return cols * cell_w + 2 + (cell_w == 2)
 
 
-def draw(stdscr, board, cursor, level_name):
+def draw(stdscr, board, cursor, level_name, records=None, result=""):
     """Paint a frame. Returns (top, left, cell_w) of the grid for mouse hits, or None."""
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -228,13 +288,19 @@ def draw(stdscr, board, cursor, level_name):
 
     fy = gy + board.rows + 1
     if board.state == "won":
-        msg, attr = f"Cleared in {board.elapsed()}s!  n for a new game", pair(P_WON)
+        msg, attr = f"Cleared in {board.elapsed()}s!{result}  n for a new game", pair(P_WON)
     elif board.state == "lost":
-        msg, attr = "Boom.  n for a new game", pair(P_LOST)
+        msg, attr = f"Boom.{result}  n for a new game", pair(P_LOST)
     else:
         msg, attr = HELP, curses.A_DIM
     msg = msg[:w]
     put(stdscr, fy, max(0, (w - len(msg)) // 2), msg, attr | curses.A_BOLD * board.over)
+    entry = (records or {}).get(level_name)
+    if entry and fy + 1 < h:                    # this level's record, under the board when there's room
+        best = best_time(records, level_name)
+        line = (f"best {int(best)}s · " if best is not None else "") + \
+            f"won {entry.get('won', 0)} of {entry.get('played', 0)}"
+        put(stdscr, fy + 1, max(0, (w - len(line)) // 2), line, curses.A_DIM)
     stdscr.refresh()
     return gy, left + 1, cell_w
 
@@ -254,10 +320,29 @@ def run(stdscr, args):
     def new_board():
         return Board(rows, cols, mines, rng)
 
+    records, records_error = load_records()
+    counts = args.seed is None              # a seeded board can be replayed, so it isn't a record
     board = new_board()
     cursor = (rows // 2, cols // 2)
+    recorded, result = False, ""
     while True:
-        geo = draw(stdscr, board, cursor, name)
+        if board.over and not recorded:
+            recorded = True
+            if name not in (n for n, *_ in LEVELS.values()) or not counts:
+                result = ""                     # custom boards and seeded games aren't recorded
+            elif records is None:
+                result = f"  ({records_error})"
+            else:
+                before = best_time(records, name)
+                new_best = record_game(records, name, board.state == "won", board.seconds())
+                error = save_records(records)
+                if error:
+                    result = f"  ({error})"
+                elif new_best:
+                    result = "  New best!" if before is not None else "  First win on this level!"
+                elif board.state == "won":
+                    result = f"  Best {int(best_time(records, name))}s."
+        geo = draw(stdscr, board, cursor, name, records, result)
         key = stdscr.getch()
         if key == ord("q"):
             return
@@ -269,10 +354,10 @@ def run(stdscr, args):
         elif key == ord("f"):
             board.toggle_flag(cursor)
         elif key == ord("n"):
-            board = new_board()
+            board, recorded, result = new_board(), False, ""
         elif 0 <= key < 256 and chr(key) in LEVELS:
             name, rows, cols, mines = LEVELS[chr(key)]
-            board = new_board()
+            board, recorded, result = new_board(), False, ""
             cursor = (rows // 2, cols // 2)
         elif key == curses.KEY_MOUSE and geo:
             try:
