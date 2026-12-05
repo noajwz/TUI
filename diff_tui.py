@@ -39,6 +39,16 @@ Row = namedtuple("Row", "kind li ri lspans rspans")
 Fold = namedtuple("Fold", "start count")
 
 
+# Byte order marks of the encodings that use more than one byte per character. UTF-32's come first:
+# its little-endian mark begins with UTF-16's.
+WIDE_BOMS = (
+    (b"\xff\xfe\x00\x00", "utf-32-le", "UTF-32 LE"),
+    (b"\x00\x00\xfe\xff", "utf-32-be", "UTF-32 BE"),
+    (b"\xff\xfe", "utf-16-le", "UTF-16 LE"),
+    (b"\xfe\xff", "utf-16-be", "UTF-16 BE"),
+)
+
+
 class Side:
     """One file as text: its lines, how they were written, and what it looked like on disk."""
 
@@ -62,15 +72,28 @@ class Side:
             return
         self.stamp = (st.st_mtime_ns, st.st_size)
         self.size, self.mtime = st.st_size, st.st_mtime
-        if b"\0" in data[:8192]:
+        wide = next(((codec, name, len(mark)) for mark, codec, name in WIDE_BOMS if data.startswith(mark)), None)
+        if wide:
+            # UTF-16 (Notepad's "Unicode", older AutoHotkey scripts) is full of zero bytes, so it
+            # has to be recognised by its byte order mark before the binary check below.
+            codec, name, skip = wide
+            self.bom = True
+            try:
+                text, self.encoding = data[skip:].decode(codec), name
+            except UnicodeDecodeError:
+                self.error = f"{short(self.path)} starts like {name} but isn't valid {name}"
+                self.lines, self.shown = [], []
+                return
+        elif b"\0" in data[:8192]:
             self.error = f"{short(self.path)} looks like a binary file, not text"
             self.lines, self.shown = [], []
             return
-        self.bom = data.startswith(b"\xef\xbb\xbf")
-        try:
-            text, self.encoding = data.decode("utf-8-sig"), "UTF-8"
-        except UnicodeDecodeError:
-            text, self.encoding = data.decode("cp1252", errors="replace"), "Windows-1252"
+        else:
+            self.bom = data.startswith(b"\xef\xbb\xbf")
+            try:
+                text, self.encoding = data.decode("utf-8-sig"), "UTF-8"
+            except UnicodeDecodeError:
+                text, self.encoding = data.decode("cp1252", errors="replace"), "Windows-1252"
         crlf = text.count("\r\n")
         lf = text.count("\n") - crlf
         cr = text.count("\r") - crlf
@@ -211,8 +234,18 @@ def folded(rows, context, opened):
     return out
 
 
+def unseen_differences(a, b):
+    """Whether the files differ in a way the text doesn't show. Unlike notes(), this leaves out
+    what is merely true of both (both read as Windows-1252), which makes no difference."""
+    if a.error or b.error:
+        return False
+    return ((a.ending != b.ending and bool(a.ending) and bool(b.ending))
+            or (a.final_newline != b.final_newline and bool(a.lines) and bool(b.lines))
+            or a.bom != b.bom or a.encoding != b.encoding)
+
+
 def notes(a, b):
-    """The differences you can't see in the text."""
+    """The differences you can't see in the text, and what both files share that's worth knowing."""
     out = []
     if a.error or b.error:
         return out
@@ -386,7 +419,7 @@ class App:
         if a.error or b.error:
             pass
         elif not (deleted or inserted or changed):
-            same = "identical" if a.lines == b.lines and not notes(a, b) else "the same text"
+            same = "identical" if a.lines == b.lines and not unseen_differences(a, b) else "the same text"
             if any(r.kind == "similar" for r in self.rows):
                 same = "the same, ignoring " + " and ".join(
                     x for x, on in (("whitespace", self.ignore_space), ("case", self.ignore_case)) if on)
@@ -699,7 +732,7 @@ def print_diff(a, b, args):
         summary += ", ignoring " + " and ".join(ignored)
     quiet = notes(a, b)
     print(summary + ("; also " + ", ".join(quiet) if quiet else ""), file=sys.stderr)
-    return 1 if deleted or inserted or changed or quiet else 0
+    return 1 if deleted or inserted or changed or unseen_differences(a, b) else 0
 
 
 def main():
