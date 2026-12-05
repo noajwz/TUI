@@ -26,10 +26,15 @@ it is used, as `diff` does. `--print` writes the same diff as text. Its exit sta
   middle, and don't count as changes.
 - **`Side.read()` records what the text hides:**
   - the line endings (CRLF/LF/CR/mixed) and whether the file ends with a newline;
-  - a UTF-8 BOM, and the encoding: UTF-8, else Windows-1252, for old Dutch Windows files;
-  - a NUL byte in the first 8 kB, which means a binary file and is refused.
+  - a byte order mark, and the encoding: UTF-16 or UTF-32 by their BOM (Notepad's "Unicode",
+    older AutoHotkey scripts), else UTF-8, else Windows-1252, for old Dutch Windows files;
+  - a NUL byte in the first 8 kB, which means a binary file and is refused. The wide encodings
+    are full of NULs, so `WIDE_BOMS` is checked before this; UTF-16 without a BOM still counts
+    as binary.
 
-  `notes()` turns differences in these into the header's "also:" line. Lines are split on
+  `notes()` turns differences in these into the header's "also:" line, plus what both share
+  ("both read as Windows-1252"); only `unseen_differences()` decides the exit status, so two
+  identical non-UTF-8 files exit 0. Lines are split on
   `\r\n|\r|\n` only: `str.splitlines()` would also split on form feeds and Unicode separators,
   which diff doesn't.
 - The window polls both files' `(mtime_ns, size)` every `TICK_MS` and compares again when one
@@ -42,7 +47,8 @@ it is used, as `diff` does. `--print` writes the same diff as text. Its exit sta
 Testing: two versions of a short list covering an edit, an insertion, a removal next to an edit
 (it must pair with the edit, not shift everything), a tab and CJK text, and a line longer than
 the pane. Then copies of the old file that differ only in CRLF, in the final newline, in
-whitespace or case (`-w -i` must say the same and exit 0), and in cp1252. Also a binary file
+whitespace or case (`-w -i` must say the same and exit 0), in cp1252, and saved as UTF-16 LE
+and BE (Python's `"…".encode('utf-16')` adds the BOM). Also a binary file
 (exit 2) and a folder as the second argument. `--print --width N` checks layout without a
 terminal. In tmux check `n`, `u`, Enter on a fold, `→`, `s`, and appending to a file while it
 is open (it says the file changed). Sizes: 110×24 and the 60×10 minimum.
