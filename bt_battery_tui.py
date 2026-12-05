@@ -139,9 +139,13 @@ def fetch_devices():
                     "state": state,
                 })
     # Anything else macOS has a level for (a mouse on a USB receiver, say) goes with the connected.
-    others = [{"name": name, "connected": True, "kind": "", "batteries": [("Battery", pct)],
-               "state": state if state in ("charging", "charged") else ""}
-              for key, (name, pct, state) in accessories.items() if key not in listed]
+    # An entry whose name starts with a connected device's ("Noa's AirPods Pro Case") is a part of
+    # that device, which system_profiler already gave with its parts, so it isn't listed twice.
+    connected_keys = [name_key(d["name"]) for d in devices if d["connected"] and d["batteries"]]
+    others = [{"name": name.replace("\ufffd", "’"), "connected": True, "kind": "",
+               "batteries": [("Battery", pct)], "state": state if state in ("charging", "charged") else ""}
+              for key, (name, pct, state) in accessories.items()
+              if key not in listed and not any(key.startswith(k) for k in connected_keys)]
     first_offline = next((i for i, d in enumerate(devices) if not d["connected"]), len(devices))
     devices[first_offline:first_offline] = others
     return devices, None
