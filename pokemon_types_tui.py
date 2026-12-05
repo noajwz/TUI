@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
-"""Terminal UI Pokémon type calculator: how hard does each type hit each other type?"""
+"""Terminal UI Pokémon type calculator: how hard does each type hit each other type?
+
+`/` looks a Pokémon up by name and defends as its types, with a note on abilities that change
+its matchups (Levitate, Flash Fire, ...). Names and types come from PokéAPI (pokeapi.co, no
+account needed) and are cached in CACHE_PATH, so a Pokémon looked up once works offline after.
+"""
 
 import argparse
 import curses
+import json
+import os
+import time
+import urllib.error
+import urllib.request
 
 TYPES = (
     "Normal", "Fire", "Water", "Electric", "Grass", "Ice", "Fighting", "Poison", "Ground",
@@ -78,6 +88,39 @@ VERDICT = {
 # Chart cells leave 1× blank so the interesting cells stand out.
 CHART_GLYPH = {2: "2", 1: "", 0.5: "½", 0: "0"}
 
+API = "https://pokeapi.co/api/v2"
+USER_AGENT = "pokemon-types-tui/1.0"
+TIMEOUT = 10
+CACHE_PATH = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                          "pokemon_types_tui.json")
+NAMES_DAYS = 30           # the name list is fetched again after this, for new games' Pokémon
+MAX_MATCHES = 14
+
+# Abilities that change what the type chart says. A Pokémon has one of its abilities, so these
+# are "may have" notes beside the chart, which only ever counts types.
+ABILITY_NOTES = {
+    "levitate": "Ground moves miss it",
+    "earth-eater": "Ground moves have no effect",
+    "flash-fire": "Fire moves have no effect",
+    "well-baked-body": "Fire moves have no effect",
+    "water-absorb": "Water moves have no effect",
+    "storm-drain": "Water moves have no effect",
+    "dry-skin": "Water moves have no effect; Fire does 1.25×",
+    "volt-absorb": "Electric moves have no effect",
+    "lightning-rod": "Electric moves have no effect",
+    "motor-drive": "Electric moves have no effect",
+    "sap-sipper": "Grass moves have no effect",
+    "thick-fat": "Fire and Ice moves do half",
+    "heatproof": "Fire moves do half",
+    "water-bubble": "Fire moves do half",
+    "purifying-salt": "Ghost moves do half",
+    "fluffy": "Fire moves do double, contact moves half",
+    "filter": "super-effective moves do ¾",
+    "solid-rock": "super-effective moves do ¾",
+    "prism-armor": "super-effective moves do ¾",
+    "wonder-guard": "only super-effective moves hurt it",
+}
+
 MODES = ("Defend", "Attack", "Chart")
 MAX_DEFENDERS = 2  # a Pokémon has at most two types
 
@@ -100,7 +143,7 @@ CLEAR_KEYS = {ord("x"), curses.KEY_BACKSPACE, 127, 8}
 MODE_KEYS = {ord("d"): 0, ord("a"): 1, ord("c"): 2}
 
 HELP = {
-    "Defend": "↑↓ move  space pick (up to 2)  x clear  tab/d/a/c mode  q quit",
+    "Defend": "/ Pokémon  ↑↓ move  space pick (up to 2)  x clear  tab/d/a/c mode  q quit",
     "Attack": "↑↓ move  space pick moves  x clear  tab/d/a/c mode  q quit",
     "Chart": "←↑↓→ move  tab/d/a/c mode  q quit",
 }
@@ -145,6 +188,101 @@ def parse_type(name):
     if not hits:
         return None, f"unknown type {name!r}"
     return None, f"{name!r} could be {', '.join(hits)}"
+
+
+# ---------------------------------------------------------------- Pokémon by name
+
+
+def load_cache(path=CACHE_PATH):
+    """{"names", "names_at", "pokemon"}; a missing or broken file is an empty cache."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            data.setdefault("pokemon", {})
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"pokemon": {}}
+
+
+def save_cache(cache, path=CACHE_PATH):
+    """Best effort: a cache that can't be written only means fetching again next time."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(cache, fh)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def api_get(path):
+    """(data, error) for a PokéAPI path; never raises."""
+    req = urllib.request.Request(f"{API}/{path}", headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.load(resp), None
+    except urllib.error.HTTPError as e:
+        return None, "not found" if e.code == 404 else f"PokéAPI said HTTP {e.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return None, f"no connection to PokéAPI ({getattr(e, 'reason', e)})"
+    except ValueError:
+        return None, "PokéAPI sent something that isn't JSON"
+
+
+def pokemon_names(cache):
+    """(names, error). A stale list is still used when PokéAPI can't be reached."""
+    names = cache.get("names")
+    if names and time.time() - cache.get("names_at", 0) < NAMES_DAYS * 86400:
+        return names, None
+    data, error = api_get("pokemon?limit=100000")
+    if error:
+        return (names, None) if names else ([], error)
+    cache["names"] = [r["name"] for r in data.get("results", []) if r.get("name")]
+    cache["names_at"] = time.time()
+    save_cache(cache)
+    return cache["names"], None
+
+
+def find_names(names, query, limit=MAX_MATCHES):
+    """Names matching what was typed: exact first, then those starting with it, then the rest."""
+    q = query.strip().lower().replace(" ", "-").replace(".", "").replace("'", "")
+    if not q:
+        return []
+    exact = [n for n in names if n == q]
+    starts = [n for n in names if n.startswith(q) and n != q]
+    inside = [n for n in names if q in n and not n.startswith(q)]
+    return (exact + starts + inside)[:limit]
+
+
+def fetch_pokemon(cache, name):
+    """({"types", "abilities"}, error) for one Pokémon, from the cache if it's there."""
+    if name in cache["pokemon"]:
+        return cache["pokemon"][name], None
+    data, error = api_get(f"pokemon/{name}")
+    if error:
+        return None, f"{display_name(name)}: {error}"
+    types = [t["type"]["name"].capitalize() for t in sorted(data.get("types", []), key=lambda t: t.get("slot", 0))]
+    types = [t for t in types if t in TYPES]
+    if not types:
+        return None, f"{display_name(name)}: PokéAPI lists no types for it"
+    entry = {"types": types[:MAX_DEFENDERS],
+             "abilities": [a["ability"]["name"] for a in data.get("abilities", []) if a.get("ability")]}
+    cache["pokemon"][name] = entry
+    save_cache(cache)
+    return entry, None
+
+
+def display_name(name):
+    """rotom-wash → Rotom-Wash, as the games write the forms."""
+    return "-".join(part.capitalize() for part in name.split("-"))
+
+
+def ability_lines(abilities):
+    """[(text, noted)] for the abilities, the matchup-changing ones with what they do."""
+    return [(f"{display_name(a).replace('-', ' ')}: {ABILITY_NOTES[a]}" if a in ABILITY_NOTES
+             else display_name(a).replace("-", " "), a in ABILITY_NOTES) for a in abilities]
 
 
 def init_colors():
@@ -243,18 +381,38 @@ def draw_type_list(win, top, cursor, picked):
             put(win, y, 2 + BADGE_W, f" {picked.index(t) + 1}", curses.A_BOLD)
 
 
-def draw_defend(win, top, x, w, cursor, picked):
+def draw_defend(win, top, x, w, cursor, picked, pokemon=None):
     defenders = picked or [TYPES[cursor]]
     label = " / ".join(defenders)
-    note = "" if picked else "   (preview — space to pick)"
-    put(win, top, x, "Defending as ", curses.A_BOLD)
-    put(win, top, x + 13, label, text_attr(defenders[0]))
-    put(win, top, x + 13 + len(label), note, curses.A_DIM)
+    if pokemon:
+        head = display_name(pokemon["name"]) + "  "
+        put(win, top, x, head, curses.A_BOLD)
+        tx = x + len(head)
+        for n, t in enumerate(defenders):
+            if n:
+                put(win, top, tx, " / ")
+                tx += 3
+            put(win, top, tx, t, text_attr(t))
+            tx += len(t)
+    else:
+        note = "" if picked else "   (preview — space to pick, / for a Pokémon)"
+        put(win, top, x, "Defending as ", curses.A_BOLD)
+        put(win, top, x + 13, label, text_attr(defenders[0]))
+        put(win, top, x + 13 + len(label), note, curses.A_DIM)
 
     groups = defend_groups(defenders)
     order = (4, 2, 1, 0.5, 0.25, 0) if len(defenders) == 2 else (2, 1, 0.5, 0)
     rows = [(m, groups.get(m, [])) for m in order]
-    y = draw_badge_rows(win, top + 2, x, w, rows, fit_gap(win, top + 2, w, rows, 1))
+    abilities = ability_lines(pokemon["abilities"]) if pokemon else []
+    reserve = 1 + (len(abilities) + 1 if abilities else 0)
+    y = draw_badge_rows(win, top + 2, x, w, rows, fit_gap(win, top + 2, w, rows, reserve))
+
+    if abilities:
+        # The chart counts types only; these are what the Pokémon's ability may change.
+        put(win, y, x, "May have", curses.A_DIM)
+        for n, (text, noted) in enumerate(abilities):
+            put(win, y + n, x + 9, text, curses.A_BOLD if noted else curses.A_DIM)
+        y += len(abilities) + 1
 
     if picked:
         a = TYPES[cursor]
@@ -316,7 +474,66 @@ def draw_chart(win, top, left, cell):
     put(win, y, left + len(a) + 3 + len(d), f"  {MULT_TEXT[m]} {VERDICT[m]}", mult_attr(m))
 
 
-def draw(stdscr, mode, cursor, picked, cell):
+def draw_search(stdscr, query, matches, chosen, cache, note):
+    """The Pokémon search, over the whole window below the title."""
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    put(stdscr, 0, 1, "Pokémon Type Calculator", pair(P_TITLE) | curses.A_BOLD)
+    put(stdscr, 2, 2, "Find a Pokémon: ", curses.A_BOLD)
+    put(stdscr, 2, 18, query + "▏")
+    for n, name in enumerate(matches[: max(0, h - 6)]):
+        y = 4 + n
+        attr = curses.A_REVERSE | curses.A_BOLD if n == chosen else 0
+        put(stdscr, y, 2, f" {display_name(name)} ".ljust(28), attr)
+        known = cache["pokemon"].get(name)
+        if known:                               # looked up before: its types, from the cache
+            x = 32
+            for t in known["types"]:
+                put_badge(stdscr, y, x, t)
+                x += BADGE_W + 1
+    if note:
+        put(stdscr, 4 + len(matches[: max(0, h - 6)]) + 1, 2, note, curses.A_DIM)
+    put(stdscr, h - 1, 1, "type a name  ↑↓ choose  enter pick  esc back", curses.A_DIM)
+    stdscr.refresh()
+
+
+def search(stdscr, cache):
+    """Let the user find a Pokémon. Returns (name, error); (None, None) when they back out."""
+    stdscr.erase()
+    put(stdscr, 2, 2, "Fetching the Pokémon names from PokéAPI…", curses.A_DIM)
+    stdscr.refresh()
+    names, error = pokemon_names(cache)
+    if error:
+        return None, error
+    query, chosen = "", 0
+    curses.curs_set(0)
+    while True:
+        matches = find_names(names, query)
+        chosen = min(chosen, max(0, len(matches) - 1))
+        note = "no Pokémon by that name" if query and not matches else ""
+        draw_search(stdscr, query, matches, chosen, cache, note)
+        try:
+            key = stdscr.get_wch()
+        except curses.error:
+            continue
+        if key == "\x1b":
+            return None, None
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            if matches:
+                return matches[chosen], None
+        elif key in (curses.KEY_UP,):
+            chosen = max(0, chosen - 1)
+        elif key in (curses.KEY_DOWN, "\t"):
+            chosen = min(len(matches) - 1, chosen + 1) if matches else 0
+        elif key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            query, chosen = query[:-1], 0
+        elif key == "\x15":                     # Ctrl-U
+            query, chosen = "", 0
+        elif isinstance(key, str) and key.isprintable() and len(query) < 30:
+            query, chosen = query + key, 0
+
+
+def draw(stdscr, mode, cursor, picked, cell, pokemon=None, message=""):
     stdscr.erase()
     h, w = stdscr.getmaxyx()
     need_w = 2 + max(chart_width(CHART_LABELS[-1]), LIST_W + 4 * (BADGE_W + 1) + 5)
@@ -343,11 +560,14 @@ def draw(stdscr, mode, cursor, picked, cell):
         x = LIST_W + 2
         panel_w = w - x - 1
         if name == "Defend":
-            draw_defend(stdscr, top, x, panel_w, cursor, picked)
+            draw_defend(stdscr, top, x, panel_w, cursor, picked, pokemon)
         else:
             draw_attack(stdscr, top, x, panel_w, cursor, picked)
 
-    put(stdscr, h - 1, 1, HELP[name], curses.A_DIM)
+    if message:
+        put(stdscr, h - 1, 1, message, pair(P_BAD) | curses.A_BOLD)
+    else:
+        put(stdscr, h - 1, 1, HELP[name], curses.A_DIM)
     stdscr.refresh()
 
 
@@ -370,13 +590,37 @@ def run(stdscr, args):
     picked = {"Defend": list(args.types), "Attack": []}
     cell = (cursor, cursor)  # chart cursor: (attacker row, defender column)
     n = len(TYPES)
+    cache = load_cache()
+    pokemon, message = None, ""             # the Pokémon the Defend picks came from, if any
+
+    def choose(name):
+        nonlocal pokemon, cursor, mode
+        stdscr.erase()
+        put(stdscr, 2, 2, f"Looking up {display_name(name)}…", curses.A_DIM)
+        stdscr.refresh()
+        entry, error = fetch_pokemon(cache, name)
+        if error:
+            return error
+        pokemon = {"name": name, **entry}
+        picked["Defend"] = list(entry["types"])
+        cursor, mode = TYPES.index(entry["types"][0]), 0
+        return ""
+
+    if args.pokemon:
+        names, error = pokemon_names(cache)
+        hits = find_names(names, args.pokemon) if names else []
+        message = error or (choose(hits[0]) if hits else f"no Pokémon called {args.pokemon!r}")
     while True:
-        draw(stdscr, mode, cursor, picked.get(MODES[mode], []), cell)
+        draw(stdscr, mode, cursor, picked.get(MODES[mode], []), cell, pokemon, message)
         key = stdscr.getch()
+        message = ""
         name = MODES[mode]
         if key == ord("q"):
             return
-        if key == ord("\t"):
+        if key == ord("/"):
+            found, error = search(stdscr, cache)
+            message = error or (choose(found) if found else "")
+        elif key == ord("\t"):
             mode = (mode + 1) % len(MODES)
         elif key == curses.KEY_BTAB:
             mode = (mode - 1) % len(MODES)
@@ -400,8 +644,12 @@ def run(stdscr, args):
         elif key in PICK_KEYS:
             limit = MAX_DEFENDERS if name == "Defend" else None
             picked[name] = toggle(picked[name], TYPES[cursor], limit)
+            if name == "Defend":
+                pokemon = None                  # the picks are the user's own now
         elif key in CLEAR_KEYS:
             picked[name] = []
+            if name == "Defend":
+                pokemon = None
 
 
 def parse_args():
@@ -410,14 +658,19 @@ def parse_args():
         "types",
         nargs="*",
         metavar="TYPE",
-        help="start defending as these one or two types; prefixes work (psy, ele)",
+        help="start defending as these one or two types (prefixes work: psy, ele), "
+        "or as a Pokémon given by name (garchomp, rotom-wash)",
     )
     args = ap.parse_args()
+    args.pokemon = None
     if len(args.types) > MAX_DEFENDERS:
         ap.error(f"a Pokémon has at most {MAX_DEFENDERS} types")
     resolved = []
     for name in args.types:
         t, err = parse_type(name)
+        if err and len(args.types) == 1 and err.startswith("unknown type"):
+            args.pokemon = name                 # not a type: look it up as a Pokémon
+            break
         if err:
             ap.error(err)
         if t not in resolved:
