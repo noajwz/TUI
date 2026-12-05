@@ -40,6 +40,19 @@ topic it opens the Main page; `h` goes back to it. What differs is what Arch pag
 - Page links keep their `#section` (`Title#Anchor`), so following one lands on the section. Search
   sorts translations (`Title (Español)`, `TRANSLATED_RE`) after English, keeping the API's order
   otherwise; random skips them.
+- **Offline.** Every article fetched is saved as `{title, html, saved}` JSON in `PAGES_DIR`
+  (`$XDG_CACHE_HOME` or `~/.cache`, `archwiki_tui/pages`), keyed by the SHA-1 of the casefolded
+  title, under both the title asked for and the real one; the oldest go past `MAX_SAVED`. The live
+  wiki is always tried first. Only when it can't be reached does `load()` use the saved copy, then
+  the **arch-wiki-docs** package (`OFFLINE_DOCS`, `/usr/share/doc/arch-wiki/html/en`), and the
+  status bar says which. Those package files are whole pages; `docs_article()` cuts out the one
+  `mw-parser-output` div, which parses like the API's HTML (Pacman: 370 blocks against 372 live).
+  Their links are relative paths (`../en/Pacman/Package_signing.html#…`), which `link_target()`
+  turns back into titles (`DOCS_LINK_RE`). Search falls back to the titles that can be read
+  offline (`offline_titles()`), without `BAD_PREFIXES` namespaces.
+- **Bookmarks and recent pages** live in `PLACES_PATH` (`places.json` beside the pages): `m`
+  toggles a bookmark (★ in the status bar), `'` lists the bookmarks, then the recent articles
+  that aren't bookmarked (`RECENT_MAX`). Every successful `load()` counts as a read.
 
 Testing: `parse_article()` + `layout()` on saved `action=parse` responses, at several widths, asserting
 no line is wider than the width, every span lies inside its line, and `text_offset(doc, len(doc.lines))`
@@ -47,4 +60,7 @@ is the same at every width. Good fixtures: `Pacman` (boxes, placeholders, out-of
 `Systemd` (colspan command tables), `Installation guide` (`hc` file blocks), `Laptop/Lenovo`
 (10-column tables that stack below 132 columns), `Main page` (dl lists). For the curses half,
 a tmux pane plus `capture-pane -p` (`-e` for colours), with a fake `pbcopy` first on `PATH` that writes
-to a file, so copy tests don't clobber the real clipboard.
+to a file, so copy tests don't clobber the real clipboard, and a fake `open`, or following an external
+link opens the real browser. `XDG_CACHE_HOME` goes to a temp folder. To test offline, run it through a
+wrapper that sets `BASE_URL` to an unreachable host and `OFFLINE_DOCS` to the English pages unpacked
+from the arch-wiki-docs package (its `.pkg.tar.zst` opens with `compression.zstd` and `tarfile`).

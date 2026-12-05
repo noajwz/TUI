@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Terminal UI for browsing the Arch Wiki: search, follow links, copy commands."""
+"""Terminal UI for browsing the Arch Wiki: search, follow links, copy commands.
+
+Every article opened is saved in CACHE_DIR, so it can still be read when the network is down; on an
+Arch machine with the arch-wiki-docs package installed, its offline copy of the whole wiki is used
+too. m bookmarks an article and ' lists the bookmarks and the pages read recently.
+"""
 
 import argparse
 import base64
 import curses
+import hashlib
 import json
 import locale
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,6 +33,16 @@ LEFT_MARGIN = 2
 TIMEOUT = 15
 SEARCH_LIMIT = 20
 MIN_CELL = 6        # a table header is cut no narrower than this
+
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "archwiki_tui")
+PAGES_DIR = os.path.join(CACHE_DIR, "pages")
+PLACES_PATH = os.path.join(CACHE_DIR, "places.json")
+MAX_SAVED = 500     # saved articles kept; the oldest go first
+RECENT_MAX = 50
+# The arch-wiki-docs package: the whole wiki as HTML, for reading offline on an Arch machine.
+OFFLINE_DOCS = "/usr/share/doc/arch-wiki/html/en"
+# Links between its pages are paths: ../en/Pacman/Package_signing.html#Section
+DOCS_LINK_RE = re.compile(r"^(?:\.\./)*(?:en/)?([^?]+?)\.html(?:#(.*))?$")
 
 VOID_TAGS = {"br", "img", "link", "meta", "hr", "wbr", "input", "col", "source", "track"}
 SKIP_TAGS = {"script", "style", "figure", "audio", "video", "form", "noscript"}
@@ -132,6 +150,147 @@ def article_url(title):
     return f"{BASE_URL}/title/" + urllib.parse.quote(title.replace(" ", "_"))
 
 
+# --------------------------------------------------------------- offline
+
+
+def _write_json(path, data):
+    """Write through a temporary file. Best effort: returns False instead of raising."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(path + ".tmp", path)
+        return True
+    except OSError:
+        return False
+
+
+def page_path(title):
+    return os.path.join(PAGES_DIR, hashlib.sha1(title.casefold().encode()).hexdigest() + ".json")
+
+
+def save_page(requested, real_title, html_text):
+    """Keep an article for reading offline, under the title asked for and its real one."""
+    record = {"title": real_title, "html": html_text, "saved": time.time()}
+    for name in {requested, real_title}:
+        _write_json(page_path(name), record)
+    prune_saved()
+
+
+def prune_saved(limit=MAX_SAVED):
+    try:
+        files = [os.path.join(PAGES_DIR, f) for f in os.listdir(PAGES_DIR) if f.endswith(".json")]
+        if len(files) > limit:
+            for path in sorted(files, key=os.path.getmtime)[: len(files) - limit]:
+                os.remove(path)
+    except OSError:
+        pass
+
+
+def saved_page(title):
+    """(real title, html, when saved) of a saved copy, or None."""
+    try:
+        with open(page_path(title), encoding="utf-8") as fh:
+            record = json.load(fh)
+        return record["title"], record["html"], record.get("saved", 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def docs_article(html_text):
+    """The article out of a whole arch-wiki-docs page: its mw-parser-output div, nothing around it."""
+    start = html_text.find('mw-parser-output"')
+    start = html_text.rfind("<div", 0, start) if start >= 0 else -1
+    if start < 0:
+        return None
+    depth = 0
+    for tag in re.finditer(r"<(/?)div\b[^>]*>", html_text[start:]):
+        depth += -1 if tag.group(1) else 1
+        if depth == 0:
+            return html_text[start:start + tag.end()]
+    return html_text[start:]
+
+
+def docs_page(title, root=None):
+    """(real title, html) from the arch-wiki-docs package, or None when it isn't installed or lacks it."""
+    root = root or OFFLINE_DOCS
+    name = title.replace(" ", "_")
+    path = os.path.join(root, name + ".html")
+    if not os.path.isfile(path):                # the files keep the wiki's capitals; try the first one up
+        path = os.path.join(root, name[:1].upper() + name[1:] + ".html")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            article = docs_article(fh.read())
+    except OSError:
+        return None
+    if not article:
+        return None
+    # The title as the file is really named: a Mac's disk finds "pacman.html" for Pacman.html.
+    folder, name = os.path.split(path)
+    try:
+        name = next((n for n in os.listdir(folder) if n.casefold() == name.casefold()), name)
+    except OSError:
+        pass
+    real = os.path.relpath(os.path.join(folder, name), root)[:-5].replace("_", " ")
+    return real, article
+
+
+def offline_titles(root=None):
+    """Every title that can be read offline: the saved articles and the arch-wiki-docs pages."""
+    root = root or OFFLINE_DOCS
+    titles = set()
+    try:
+        for name in os.listdir(PAGES_DIR):
+            record = saved_page_file(os.path.join(PAGES_DIR, name))
+            if record:
+                titles.add(record)
+    except OSError:
+        pass
+    if os.path.isdir(root):
+        for folder, _dirs, files in os.walk(root):
+            for name in files:
+                if name.endswith(".html"):
+                    rel = os.path.relpath(os.path.join(folder, name), root)[:-5]
+                    if not re.fullmatch(r"[0-9a-f]{32}", rel):   # hashed names of odd titles
+                        titles.add(rel.replace("_", " "))
+    return sorted(t for t in titles if not t.startswith(BAD_PREFIXES))   # Category: pages and the like
+
+
+def saved_page_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)["title"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"{seconds // size} {unit} ago"
+    return "just now"
+
+
+def load_places():
+    """{"bookmarks": [{title, at}], "recent": [{title, at}]}, empty when there's no file yet."""
+    try:
+        with open(PLACES_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    for key in ("bookmarks", "recent"):
+        items = data.get(key)
+        data[key] = [i for i in items if isinstance(i, dict) and i.get("title")] if isinstance(items, list) else []
+    return data
+
+
+def save_places(places):
+    _write_json(PLACES_PATH, places)
+
+
 # --------------------------------------------------------------- parsing
 
 
@@ -185,6 +344,13 @@ def link_target(href):
     if href.startswith("#"):
         anchor = urllib.parse.unquote(href[1:])
         return ("anchor", anchor) if anchor else None
+    docs = DOCS_LINK_RE.match(href) if not href.startswith(("/", "http", "//")) else None
+    if docs:                                    # a page of the arch-wiki-docs copy
+        title = urllib.parse.unquote(docs.group(1)).replace("_", " ")
+        anchor = urllib.parse.unquote(docs.group(2) or "")
+        if title.startswith(BAD_PREFIXES):
+            return None
+        return "page", f"{title}#{anchor}" if anchor else title
     if href.startswith("//"):
         href = "https:" + href
     if href.startswith("https://man.archlinux.org/man/"):
@@ -991,6 +1157,8 @@ HELP_TEXT = [
     ("  /", "find in this article   n / N  next / previous match"),
     ("  t", "table of contents"),
     ("  h", "Main page          r  random article"),
+    ("  m", "bookmark this article (again to remove)"),
+    ("  '", "bookmarks and recently read articles"),
     ("Other", ""),
     ("  o", "open this article in the browser"),
     ("  y", "copy the article URL"),
@@ -999,6 +1167,7 @@ HELP_TEXT = [
     ("", ""),
     ("Copying a command block drops the $ / # prompts.", ""),
     ("man(8) links open in man on Linux, man.archlinux.org elsewhere.", ""),
+    ("Articles you open are saved, and shown from there when the wiki can't be reached.", ""),
 ]
 
 ERROR_STARTS = ("Could", "No ", "Nothing", "Search failed", "Copy failed", "Select")
@@ -1023,6 +1192,8 @@ class Browser:
         self.query = ""
         self.width = 80
         self.full_width = False
+        self.source = ""                        # "" when live, else where the offline copy came from
+        self.places = load_places()
         self._init_colors()
 
     # -- colours --
@@ -1115,22 +1286,38 @@ class Browser:
     # -- loading articles --
 
     def load(self, title, push=True, anchor=None):
+        offline_note = ""
         if title in self.cache:
-            real_title, blocks = self.cache[title]
+            real_title, blocks, source = self.cache[title]
         else:
             result, error = self.call(f"Loading {title}...", fetch_article, title)
+            source = ""
             if error:
-                self.message = f"Could not load '{title}': {error}"
-                self.load_failed = "error"
-                return False
-            if result is None:
+                # No wiki: a copy saved earlier, else the arch-wiki-docs package.
+                saved = saved_page(title)
+                docs = None if saved else docs_page(title)
+                if saved:
+                    real_title, html_text, at = saved
+                    source = f"saved {ago(time.time() - at)}"
+                elif docs:
+                    real_title, html_text = docs
+                    source = "arch-wiki-docs"
+                else:
+                    self.message = f"Could not load '{title}': {error}"
+                    self.load_failed = "error"
+                    return False
+                offline_note = ("Offline: the wiki can't be reached, showing the "
+                                + ("arch-wiki-docs copy" if source == "arch-wiki-docs" else f"copy {source}"))
+            elif result is None:
                 self.message = f"No article '{title}'."
                 self.load_failed = "missing"
                 return False
-            real_title, html_text = result
+            else:
+                real_title, html_text = result
+                save_page(title, real_title, html_text)
             blocks = parse_article(html_text)
-            self.cache[real_title] = (real_title, blocks)
-            self.cache[title] = (real_title, blocks)
+            self.cache[real_title] = (real_title, blocks, source)
+            self.cache[title] = (real_title, blocks, source)
 
         if push:
             self.remember()
@@ -1140,6 +1327,7 @@ class Browser:
 
         self.title = real_title
         self.blocks = blocks
+        self.source = source
         self.is_article = True
         self.load_failed = None
         self.relayout()
@@ -1147,10 +1335,52 @@ class Browser:
         self.sel = -1
         self.matches = []
         self.match_at = -1
-        self.message = ""
+        self.message = offline_note
+        self.note_recent(real_title)
         if anchor:
             self.goto_anchor(anchor)
         return True
+
+    # -- bookmarks and recent pages --
+
+    def bookmarked(self, title):
+        return any(b["title"] == title for b in self.places["bookmarks"])
+
+    def note_recent(self, title):
+        recent = [r for r in self.places["recent"] if r["title"] != title]
+        self.places["recent"] = ([{"title": title, "at": time.time()}] + recent)[:RECENT_MAX]
+        save_places(self.places)
+
+    def toggle_bookmark(self):
+        if not self.is_article:
+            self.no_article()
+            return
+        if self.bookmarked(self.title):
+            self.places["bookmarks"] = [b for b in self.places["bookmarks"] if b["title"] != self.title]
+            self.message = f"Removed the bookmark for {self.title}."
+        else:
+            self.places["bookmarks"].append({"title": self.title, "at": time.time()})
+            self.message = f"Bookmarked {self.title}."
+        save_places(self.places)
+
+    def do_places(self):
+        """Bookmarks first, then the recently read articles that aren't bookmarked."""
+        now = time.time()
+        marked = sorted(self.places["bookmarks"], key=lambda b: b["title"].casefold())
+        rows, titles = [], []
+        for b in marked:
+            rows.append((f"★ {b['title']}", "bookmarked " + ago(now - b.get("at", now))))
+            titles.append(b["title"])
+        for r in self.places["recent"]:
+            if not self.bookmarked(r["title"]):
+                rows.append((f"  {r['title']}", "read " + ago(now - r.get("at", now))))
+                titles.append(r["title"])
+        if not rows:
+            self.message = "No bookmarks or recent articles yet; m bookmarks this one."
+            return
+        choice = self.pick("Bookmarks and recent articles", rows)
+        if choice is not None:
+            self.load(titles[choice])
 
     def show_notice(self, heading, lines):
         """Render a plain message as the current page, so it stays on screen."""
@@ -1423,8 +1653,10 @@ class Browser:
         total = max(1, len(self.doc.lines))
         seen = min(total, self.top + self.body_height)
         pct = int(seen * 100 / total)
-        left = f" {self.title} "
-        right = f" wiki.archlinux.org  {pct:>3}% "
+        star = "★ " if self.is_article and self.bookmarked(self.title) else ""
+        left = f" {star}{self.title} "
+        where = f"offline · {self.source}" if self.source else "wiki.archlinux.org"
+        right = f" {where}  {pct:>3}% "
         bar = left + " " * max(0, width - 1 - len(left) - len(right)) + right
         self.put(0, 0, bar.ljust(width - 1), self.color["bar"], width)
 
@@ -1435,7 +1667,7 @@ class Browser:
                      self.color["err"] if error else self.color["bar"], width)
         else:
             hint = (" s search  Tab link  c code  Enter follow/copy  Backspace back"
-                    "  t contents  / find  ? help  q quit ")
+                    "  t contents  m mark  ' places  ? help  q quit ")
             self.put(height - 1, 0, hint[:width - 1].ljust(width - 1), self.color["bar"], width)
 
     # -- modal widgets --
@@ -1540,8 +1772,14 @@ class Browser:
             return
         results, error = self.call(f"Searching {query}...", search_titles, query)
         if error:
-            self.message = f"Search failed: {error}"
-            return
+            # Offline: search the titles that can be read without the wiki.
+            needle = query.casefold()
+            results = [(t, "offline") for t in offline_titles() if needle in t.casefold()]
+            results.sort(key=lambda row: (not row[0].casefold().startswith(needle), bool(TRANSLATED_RE.search(row[0]))))
+            if not results:
+                self.message = f"Search failed: {error}"
+                return
+            self.message = f"Offline: {len(results)} saved article{'s' if len(results) != 1 else ''} match"
         if not results:
             self.message = f"Nothing found for '{query}'."
             return
@@ -1633,6 +1871,10 @@ class Browser:
                 self.copy_url() if self.is_article else self.no_article()
             elif key == ord("w"):
                 self.toggle_width()
+            elif key == ord("m"):
+                self.toggle_bookmark()
+            elif key == ord("'"):
+                self.do_places()
             elif key == ord("?"):
                 self.show_help()
             else:
