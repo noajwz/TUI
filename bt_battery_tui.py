@@ -3,7 +3,9 @@
 
 Three macOS tools, no network: `system_profiler` lists the Bluetooth devices and the levels of
 earbuds and their case, `ioreg` has the level of devices it leaves out (a Magic Mouse, keyboard or
-trackpad), matched by Bluetooth address, and `pmset` reports the Mac's battery.
+trackpad), matched by Bluetooth address, and `pmset` reports the Mac's battery and, with
+`-g accps`, the accessories macOS shows a level for in the menu bar (a Logitech mouse, say),
+matched by name.
 """
 
 import argparse
@@ -31,6 +33,8 @@ BATTERY_LABELS = {
 
 # "83%; discharging; 5:05 remaining present: true", one line per internal battery
 PMSET_RE = re.compile(r"InternalBattery.*?(\d+)%;\s*([^;]+);\s*([^\t\n]*?)\s*present")
+# pmset -g accps: " -MX Master 3S (id=36836244)\t20%; " or "...\t96%; discharging present: true"
+ACCPS_RE = re.compile(r"^\s*-(.+?) \(id=\d+\)\s+(\d+)%;\s*([a-z ]*?)\s*(?:present|;|$)", re.M)
 
 
 # ---------------------------------------------------------------- reading
@@ -39,7 +43,10 @@ PMSET_RE = re.compile(r"InternalBattery.*?(\d+)%;\s*([^;]+);\s*([^\t\n]*?)\s*pre
 def run(command, text=True):
     """(stdout, error) of a command; never raises."""
     try:
-        out = subprocess.run(command, capture_output=True, text=text, timeout=COMMAND_TIMEOUT, check=True)
+        # Names can hold bytes that aren't UTF-8 (pmset mangles a curly apostrophe), so replace
+        # them rather than let a device name crash the whole screen.
+        out = subprocess.run(command, capture_output=True, timeout=COMMAND_TIMEOUT, check=True,
+                             **({"encoding": "utf-8", "errors": "replace"} if text else {}))
         return out.stdout, None
     except subprocess.TimeoutExpired:
         return None, f"{command[0]} took longer than {COMMAND_TIMEOUT}s"
@@ -69,6 +76,25 @@ def ioreg_levels():
     return levels
 
 
+def name_key(name):
+    """A device name reduced to ASCII letters and digits, so "Noa’s AirPods" matches pmset's
+    mangled "Noa?s AirPods"."""
+    return "".join(c for c in name.lower() if c.isascii() and c.isalnum())
+
+
+def accessory_levels():
+    """{name_key: (name, percent, state)} for the accessories macOS has a level for; {} if none."""
+    out, error = run(["pmset", "-g", "accps"])
+    if error or not out:
+        return {}
+    levels = {}
+    for match in ACCPS_RE.finditer(out):
+        name = match.group(1).strip()
+        if not name.startswith("InternalBattery"):
+            levels[name_key(name)] = (name, int(match.group(2)), match.group(3).strip())
+    return levels
+
+
 def fetch_devices():
     """([device], error) for every paired Bluetooth device, connected ones first."""
     out, error = run(["system_profiler", "-json", "SPBluetoothDataType"])
@@ -80,6 +106,8 @@ def fetch_devices():
         return [], f"unexpected output from system_profiler: {e}"
 
     extra = ioreg_levels()
+    accessories = accessory_levels()
+    listed = set()                              # accessories that are also in the Bluetooth list
     devices = []
     for connected, key in ((True, "device_connected"), (False, "device_not_connected")):
         for entry in data.get(key, []):
@@ -96,12 +124,26 @@ def fetch_devices():
                 level = extra.get(address_key(attrs.get("device_address")))
                 if connected and not batteries and level is not None:
                     batteries.append(("Battery", level))
+                state = ""
+                accessory = accessories.get(name_key(name)) if connected else None
+                if accessory:
+                    listed.add(name_key(name))
+                    if not batteries:           # the last resort: what the menu bar shows
+                        batteries.append(("Battery", accessory[1]))
+                        state = accessory[2] if accessory[2] in ("charging", "charged") else ""
                 devices.append({
                     "name": name,
                     "connected": connected,
                     "kind": attrs.get("device_minorType", ""),
                     "batteries": batteries,
+                    "state": state,
                 })
+    # Anything else macOS has a level for (a mouse on a USB receiver, say) goes with the connected.
+    others = [{"name": name, "connected": True, "kind": "", "batteries": [("Battery", pct)],
+               "state": state if state in ("charging", "charged") else ""}
+              for key, (name, pct, state) in accessories.items() if key not in listed]
+    first_offline = next((i for i, d in enumerate(devices) if not d["connected"]), len(devices))
+    devices[first_offline:first_offline] = others
     return devices, None
 
 
@@ -191,7 +233,8 @@ def build_rows(snapshot, width):
             name_w = max(10, width - 4 - len(device["kind"]) - 2)
             name = device["name"] if len(device["name"]) <= name_w else device["name"][:name_w - 1] + "…"
             rows.append([("  " + name, "bold")]
-                        + ([("  " + device["kind"], "dim")] if device["kind"] else []))
+                        + ([("  " + device["kind"], "dim")] if device["kind"] else [])
+                        + ([("  " + device["state"], "good")] if device.get("state") else []))
             for label, pct in device["batteries"]:
                 rows.append(battery_row(4, label, pct, bar_w))
             if not device["batteries"]:
