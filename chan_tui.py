@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Terminal UI for reading 4chan: boards, catalogs and threads. Read-only."""
+"""Terminal UI for reading 4chan: boards, catalogs and threads. Read-only.
+
+f follows a thread and F lists the followed ones with their new posts, checked in the background
+and kept between runs in CACHE_DIR. d saves every file in a thread to ~/Downloads.
+"""
 
 import argparse
 import curses
@@ -10,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -26,6 +31,10 @@ USER_AGENT = "chan-tui/1.0 (terminal 4chan reader)"
 TIMEOUT = 15
 MIN_INTERVAL = 1.0      # the API rules: no more than one request a second
 THREAD_REFRESH = 30     # seconds between refetches while watching a thread
+FOLLOW_REFRESH = 60     # seconds between background checks of each followed thread
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "chan_tui")
+FOLLOW_PATH = os.path.join(CACHE_DIR, "followed.json")
+DOWNLOADS = os.path.expanduser("~/Downloads")
 MAX_WIDTH = 100
 LEFT_MARGIN = 2
 BODY_INDENT = 2
@@ -47,27 +56,29 @@ BOARD_HREF_RE = re.compile(HOST + r"/(\w+)/(?:catalog)?(?:#s=(.*))?$")
 
 
 _last_request = 0.0
+_api_lock = threading.Lock()    # the reader and the follow checker share the one-a-second rule
 
 
 def api_get(path, since=None):
     """GET one JSON endpoint. Returns (data, last_modified); data is None on a 304."""
     global _last_request
-    wait = _last_request + MIN_INTERVAL - time.monotonic()
-    if wait > 0:
-        time.sleep(wait)
-    headers = {"User-Agent": USER_AGENT}
-    if since:
-        headers["If-Modified-Since"] = since
-    req = urllib.request.Request(API + path, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.load(resp), resp.headers.get("Last-Modified")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            return None, since
-        raise
-    finally:
-        _last_request = time.monotonic()
+    with _api_lock:
+        wait = _last_request + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        headers = {"User-Agent": USER_AGENT}
+        if since:
+            headers["If-Modified-Since"] = since
+        req = urllib.request.Request(API + path, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.load(resp), resp.headers.get("Last-Modified")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                return None, since
+            raise
+        finally:
+            _last_request = time.monotonic()
 
 
 def fetch_boards():
@@ -492,6 +503,178 @@ def catalog_entry(thread, width):
 # ------------------------------------------------------------------ UI
 
 
+# ----------------------------------------------------------------- following and saving
+
+
+class Follows:
+    """The followed threads, kept in FOLLOW_PATH, and the thread that checks them one at a time.
+
+    Each entry: board, no, title, read (the last post number read), last (the newest post
+    number seen), new, replies, state ("" / "closed" / "archived" / "404"), checked, modified.
+    """
+
+    def __init__(self, path=FOLLOW_PATH):
+        self.path = path
+        self.lock = threading.Lock()
+        self.items = self.load()
+        self.started = False
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return [e for e in data if isinstance(e, dict) and e.get("board") and e.get("no")]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def save(self):
+        """Through a temporary file; called with the lock held. Best effort."""
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(self.items, fh, indent=1)
+            os.replace(self.path + ".tmp", self.path)
+        except OSError:
+            pass
+
+    def find(self, board, no):
+        return next((e for e in self.items if e["board"] == board and e["no"] == no), None)
+
+    def toggle(self, board, no, title, posts):
+        """Follow or unfollow. Returns True when the thread is now followed."""
+        with self.lock:
+            entry = self.find(board, no)
+            if entry:
+                self.items.remove(entry)
+                self.save()
+                return False
+            last = posts[-1]["no"]
+            self.items.append({"board": board, "no": no, "title": title, "read": last, "last": last,
+                               "new": 0, "replies": len(posts) - 1, "state": thread_state(posts[0]),
+                               "checked": time.time(), "modified": None})
+            self.save()
+            return True
+
+    def mark_read(self, board, no, posts):
+        """Reading a followed thread: everything in `posts` counts as read."""
+        with self.lock:
+            entry = self.find(board, no)
+            if entry and posts:
+                entry.update(read=posts[-1]["no"], last=posts[-1]["no"], new=0,
+                             replies=len(posts) - 1, state=thread_state(posts[0]))
+                self.save()
+
+    def unread(self):
+        with self.lock:
+            return sum(1 for e in self.items if e.get("new"))
+
+    def start(self):
+        if not self.started:
+            self.started = True
+            threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            with self.lock:
+                due = [e for e in self.items if e.get("state") not in ("404", "archived")
+                       and time.time() - e.get("checked", 0) >= FOLLOW_REFRESH]
+                entry = min(due, key=lambda e: e.get("checked", 0)) if due else None
+                if entry:
+                    board, no, since = entry["board"], entry["no"], entry.get("modified")
+            if entry:
+                self.check(entry, board, no, since)
+            time.sleep(1)
+
+    def check(self, entry, board, no, since):
+        try:
+            posts, modified = fetch_thread(board, no, since)
+            error = None
+        except urllib.error.HTTPError as exc:
+            posts, modified, error = None, since, exc.code
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, OSError, KeyError, ValueError):
+            posts, modified, error = None, since, "network"
+        with self.lock:
+            if entry not in self.items:             # unfollowed while it was being checked
+                return
+            entry["checked"] = time.time()
+            if error == 404:
+                entry["state"] = "404"
+            elif posts:
+                entry.update(modified=modified, last=posts[-1]["no"], replies=len(posts) - 1,
+                             new=sum(1 for p in posts if p["no"] > entry.get("read", 0)),
+                             state=thread_state(posts[0]))
+            self.save()
+
+
+def thread_state(op):
+    return "archived" if op.get("archived") else "closed" if op.get("closed") else ""
+
+
+def file_name(post):
+    """No.123456_original name.jpg, made safe for a file name."""
+    name = clean(post.get("filename", "")) or str(post["tim"])
+    name = re.sub(r'[/\\:\x00-\x1f]', "_", name).strip(". ") or str(post["tim"])
+    return f"{post['no']}_{name[:120]}{post['ext']}"
+
+
+class Download:
+    """Saves every file in a thread into a folder, one request a second, on its own thread."""
+
+    def __init__(self, board, no, posts, folder):
+        self.board, self.no, self.folder = board, no, folder
+        self.files = [p for p in posts if "tim" in p and "ext" in p]
+        self.done = self.skipped = self.failed = 0
+        self.bytes = 0
+        self.stop = False
+        self.finished = False
+        self.told = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        os.makedirs(self.folder, exist_ok=True)
+        last = 0.0
+        for post in self.files:
+            if self.stop:
+                break
+            path = os.path.join(self.folder, file_name(post))
+            if os.path.exists(path) and (not post.get("fsize") or os.path.getsize(path) == post["fsize"]):
+                self.skipped += 1                   # already saved: a second run fetches only new files
+                continue
+            wait = last + MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            last = time.monotonic()
+            req = urllib.request.Request(media_url(self.board, post), headers={"User-Agent": USER_AGENT})
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT * 4) as resp, open(path + ".part", "wb") as fh:
+                    while chunk := resp.read(1 << 16):
+                        fh.write(chunk)
+                        self.bytes += len(chunk)
+                os.replace(path + ".part", path)
+                self.done += 1
+            except (urllib.error.URLError, TimeoutError, OSError):
+                self.failed += 1
+                try:
+                    os.remove(path + ".part")
+                except OSError:
+                    pass
+        self.finished = True
+
+    def progress(self):
+        total = len(self.files)
+        count = self.done + self.skipped + self.failed
+        return f"saving {count}/{total} files" + (f", {self.failed} failed" if self.failed else "")
+
+    def summary(self):
+        where = self.folder.replace(os.path.expanduser("~"), "~")
+        bits = [f"{self.done} saved ({file_size(self.bytes)})"]
+        if self.skipped:
+            bits.append(f"{self.skipped} already there")
+        if self.failed:
+            bits.append(f"{self.failed} failed")
+        return ("Stopped: " if self.stop else "Saved: ") + ", ".join(bits) + f" in {where}"
+
+
 HELP_TEXT = [
     ("Everywhere", ""),
     ("  j / k, arrows", "move / scroll one line"),
@@ -514,6 +697,11 @@ HELP_TEXT = [
     ("  v", "show the post's image in the terminal (needs termimage.py)"),
     ("  s", "show / hide spoilers"),
     ("  a", f"watch: refetch every {THREAD_REFRESH} s and mark new posts"),
+    ("  f", "follow / unfollow this thread"),
+    ("  d", "save every file in the thread to ~/Downloads (d again stops)"),
+    ("Followed threads", ""),
+    ("  F", "the followed threads, anywhere; new posts are checked every minute"),
+    ("  Enter / f", "open the thread / unfollow it"),
 ]
 
 BACK_KEYS = (curses.KEY_BACKSPACE, 127, 8, ord("["), curses.KEY_LEFT)
@@ -529,6 +717,9 @@ class App:
         self.boards = []
         self.reveal = False
         self.full_width = False
+        self.follows = Follows()
+        self.follows.start()
+        self.download = None                    # the Download running or last run, if any
         self._init_colors()
 
     # -- colours --
@@ -632,9 +823,9 @@ class App:
         if screen.load():
             self.screens.append(screen)
 
-    def open_thread(self, board, no, post=None):
+    def open_thread(self, board, no, post=None, first_new=None):
         screen = ThreadScreen(self, board, no)
-        if screen.load(post):
+        if screen.load(post, first_new):
             self.screens.append(screen)
 
     # -- outside the terminal --
@@ -693,6 +884,8 @@ class App:
         self.stdscr.erase()
         height, width = self.stdscr.getmaxyx()
         left, right = screen.status()
+        if self.download and not self.download.finished:
+            right = f"{self.download.progress()}  ·  {right}"
         left, right = f" {left} ", f" {right} "
         left = clip(left, max(0, width - 1 - cwidth(right)))
         bar = left + " " * max(0, width - 1 - cwidth(left) - cwidth(right)) + right
@@ -785,6 +978,9 @@ class App:
         while self.screens:
             screen = self.screens[-1]
             screen.tick()
+            if self.download and self.download.finished and not self.download.told:
+                self.download.told = True
+                self.message = self.download.summary()
             self.draw()
             key = self.stdscr.getch()
             if key == -1:
@@ -798,6 +994,9 @@ class App:
                     each.relayout()
             elif key == ord("?"):
                 self.show_help()
+            elif key == ord("F"):
+                if not isinstance(screen, FollowedScreen):
+                    self.screens.append(FollowedScreen(self))
             elif key == ord("w"):
                 self.full_width = not self.full_width
                 for each in self.screens:
@@ -961,7 +1160,9 @@ class BoardsScreen(ListScreen):
         return left, count + ("  sfw only" if self.app.sfw else "")
 
     def hint(self):
-        return "Enter open board  / filter  r reload  ? help  q quit"
+        unread = self.app.follows.unread()
+        return ("Enter open board  F followed" + (f" ({unread} with new posts)" if unread else "")
+                + "  / filter  r reload  ? help  q quit")
 
     def open(self, board):
         self.app.open_board(board["board"])
@@ -1064,6 +1265,75 @@ class CatalogScreen(ListScreen):
         return True
 
 
+class FollowedScreen(ListScreen):
+    """The followed threads, newest posts first; the list redraws as the checker finds them."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.refilter()
+
+    def refilter(self):
+        with self.app.follows.lock:
+            entries = [dict(e) for e in self.app.follows.items]
+        needle = self.query.lower()
+        entries = [e for e in entries if needle in (e.get("title", "") + " " + e["board"]).lower()]
+        # Threads with new posts first, then live ones, then the dead.
+        entries.sort(key=lambda e: (not e.get("new"), e.get("state") == "404", -e.get("checked", 0)))
+        keep = self.items[self.sel] if self.items and self.sel < len(self.items) else None
+        self.items = entries
+        if keep:                                # stay on the same thread as the list re-sorts
+            self.sel = next((i for i, e in enumerate(entries)
+                             if (e["board"], e["no"]) == (keep["board"], keep["no"])), self.sel)
+        self.changed()
+
+    def tick(self):
+        self.refilter()
+
+    def entry_lines(self, e, width):
+        state = e.get("state")
+        if state == "404":
+            meta, style = "404 - gone", "nsfw"
+        elif e.get("new"):
+            meta, style = f"+{e['new']} new", "subject"
+        else:
+            meta, style = "no new posts", "meta"
+        detail = f"{e.get('replies', 0)} replies" + (f"  {state}" if state in ("closed", "archived") else "")
+        detail += f"  checked {ago(e.get('checked', 0))} ago"
+        head = clip(f"/{e['board']}/ " + (e.get("title") or str(e["no"])), max(10, width - cwidth(meta) - 2))
+        gap = " " * max(2, width - cwidth(head) - cwidth(meta))
+        return [[(head, "bold", None), (gap, "text", None), (meta, style, None)],
+                [("  " + detail, "meta", None)], []]
+
+    def empty_text(self):
+        return "No followed threads - f in a thread follows it."
+
+    def status(self):
+        n = len(self.items)
+        unread = sum(1 for e in self.items if e.get("new"))
+        return "Followed threads", f"{n} thread{'s' if n != 1 else ''}, {unread} with new posts"
+
+    def hint(self):
+        return "Enter open  f unfollow  r check all now  / filter  Backspace back  ? help"
+
+    def open(self, e):
+        self.app.open_thread(e["board"], e["no"], first_new=e.get("read"))
+
+    def key(self, key):
+        if key == ord("f") and self.items:
+            e = self.items[self.sel]
+            self.app.follows.toggle(e["board"], e["no"], e.get("title", ""), [])
+            self.app.message = f"Unfollowed /{e['board']}/{e['no']}."
+            self.refilter()
+        elif key == ord("r"):
+            with self.app.follows.lock:
+                for e in self.app.follows.items:
+                    e["checked"] = 0                # all due now; the checker goes one a second
+            self.app.message = "Checking every followed thread..."
+        else:
+            return super().key(key)
+        return True
+
+
 class ThreadScreen:
     def __init__(self, app, board, no):
         self.app = app
@@ -1086,16 +1356,29 @@ class ThreadScreen:
 
     # -- loading --
 
-    def load(self, post=None):
+    def load(self, post=None, first_new=None):
         result, error = self.app.call(f"Loading /{self.board}/{self.no}...",
                                       fetch_thread, self.board, self.no)
         if error:
             self.app.message = f"Could not load /{self.board}/{self.no}: {error}"
+            if "404" in error:
+                with self.app.follows.lock:
+                    entry = self.app.follows.find(self.board, self.no)
+                    if entry:
+                        entry["state"] = "404"
+                        self.app.follows.save()
             return False
         self.set_posts(*result)
+        # Opened from the followed list: mark where the unread posts begin, and start there.
+        if first_new and self.posts and self.posts[-1]["no"] > first_new:
+            self.new_after = first_new
         self.relayout()
         if post and post in self.doc.post_rows:
             self.top = min(self.doc.post_rows[post], self.max_top())
+        elif self.new_after:
+            following = next((p["no"] for p in self.posts if p["no"] > self.new_after), None)
+            if following in self.doc.post_rows:
+                self.top = min(max(0, self.doc.post_rows[following] - 1), self.max_top())
         return True
 
     def set_posts(self, posts, modified):
@@ -1104,6 +1387,11 @@ class ThreadScreen:
         self.replies = backlinks(posts, self.parsed)
         self.modified = modified
         self.fetched = time.time()
+        self.app.follows.mark_read(self.board, self.no, posts)   # only if it's followed
+
+    def title(self):
+        op = self.posts[0]
+        return one_line(clean(op.get("sub", ""))) or one_line(plain_text(self.parsed[0]))[:60]
 
     def refresh(self, quiet=False):
         result, error = self.app.call("Checking for new posts...", fetch_thread,
@@ -1183,6 +1471,8 @@ class ThreadScreen:
         total = max(1, len(self.doc.lines))
         pct = int(min(total, self.top + self.app.body_height) * 100 / total)
         state = f"watching, checked {ago(self.fetched)} ago  " if self.watch else ""
+        if self.app.follows.find(self.board, self.no):
+            state = "followed  " + state
         if op.get("archived"):
             state = "archived  "
         elif op.get("closed"):
@@ -1194,7 +1484,7 @@ class ThreadScreen:
         if self.sel >= 0 and self.link_visible(self.sel):
             kind, target, _ = self.doc.links[self.sel]
             return self.preview(kind, target)
-        return "Tab link  Enter follow  > < posts  i file  a watch  r refresh  Backspace back  ? help"
+        return "Tab link  Enter open link  > < posts  f follow  d save files  a watch  r refresh  ? help"
 
     def preview(self, kind, target):
         if kind == "post":
@@ -1345,6 +1635,21 @@ class ThreadScreen:
 
     # -- keys --
 
+    def save_files(self):
+        running = self.app.download
+        if running and not running.finished:
+            running.stop = True
+            self.app.message = "Stopping the download after the current file..."
+            return
+        files = sum(1 for p in self.posts if "tim" in p)
+        if not files:
+            self.app.message = "No files in this thread."
+            return
+        folder = os.path.join(DOWNLOADS, f"{self.board}-{self.no}")
+        self.app.download = Download(self.board, self.no, self.posts, folder)
+        self.app.message = (f"Saving {files} file{'s' if files != 1 else ''} to "
+                            f"{folder.replace(os.path.expanduser('~'), '~')}, one a second - d stops")
+
     def key(self, key):
         body = self.app.body_height
         if key in (curses.KEY_DOWN, ord("j")):
@@ -1389,6 +1694,13 @@ class ThreadScreen:
                 self.watch = not self.watch
                 self.app.message = (f"Watching - refetching every {THREAD_REFRESH} s."
                                     if self.watch else "Stopped watching.")
+        elif key == ord("f"):
+            if self.app.follows.toggle(self.board, self.no, self.title(), self.posts):
+                self.app.message = "Following this thread - F lists the followed threads."
+            else:
+                self.app.message = "Stopped following this thread."
+        elif key == ord("d"):
+            self.save_files()
         elif key == ord("s"):
             self.app.reveal = not self.app.reveal
             self.app.message = "Spoilers shown." if self.app.reveal else "Spoilers hidden."
