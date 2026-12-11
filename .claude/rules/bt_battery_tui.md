@@ -21,7 +21,9 @@ Each is run through `run()`, which returns `(stdout, error)` and never raises.
   isn't UTF-8 (`run()` decodes with `errors="replace"` for that reason). An accessory with a level
   that isn't in the Bluetooth list (a USB receiver's mouse) is added to the connected devices, unless its
   name starts with a connected device's that already has levels: pmset lists AirPods and
-  "AirPods Pro Case" separately, and the case is already one of the AirPods' rows. pmset's
+  "AirPods Pro Case" separately, and the case is already one of the AirPods' rows. AirPods in
+  their case are "not connected" to system_profiler while pmset still reports them, so an added
+  accessory removes the not-connected Bluetooth entry of the same name. pmset's
   mangled apostrophe is shown as ’ in those names.
 - **iPhones and iPads** aren't in pmset or ioreg at all (system_profiler only has an address and
   RSSI). If libimobiledevice is installed (Homebrew; `find_tool()` also looks in Homebrew's bin
