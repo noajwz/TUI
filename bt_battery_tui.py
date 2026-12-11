@@ -226,6 +226,10 @@ def fetch_devices():
                "batteries": [("Battery", pct)], "state": state if state in ("charging", "charged") else ""}
               for key, (name, pct, state) in accessories.items()
               if key not in listed and not any(key.startswith(k) for k in connected_keys)]
+    # AirPods in their case are "not connected" to system_profiler while pmset still has their
+    # level, so they're one of those; drop the name-only entry rather than list them twice.
+    other_keys = {name_key(o["name"]) for o in others}
+    devices = [d for d in devices if d["connected"] or name_key(d["name"]) not in other_keys]
     first_offline = next((i for i, d in enumerate(devices) if not d["connected"]), len(devices))
     devices[first_offline:first_offline] = others
     add_idevices(devices)
