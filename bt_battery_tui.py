@@ -6,20 +6,28 @@ earbuds and their case, `ioreg` has the level of devices it leaves out (a Magic 
 trackpad), matched by Bluetooth address, and `pmset` reports the Mac's battery and, with
 `-g accps`, the accessories macOS shows a level for in the menu bar (a Logitech mouse, say),
 matched by name.
+
+An iPhone or iPad is out of reach of all three. If libimobiledevice is installed
+(`brew install libimobiledevice`), its `ideviceinfo` reads one connected over USB, or over Wi-Fi
+with "Show this iPhone when on Wi-Fi" on in Finder; without it nothing changes.
 """
 
 import argparse
 import curses
 import json
+import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
 import time
 
 REFRESH_SECONDS = 5
+IDEVICE_SECONDS = 30                           # how often to ask an iPhone, which changes slowly
 COMMAND_TIMEOUT = 5
+HOMEBREW_BINS = ("/opt/homebrew/bin", "/usr/local/bin")
 LOW, MEDIUM = 20, 50                           # below these a level turns red, then yellow
 MIN_BAR, MAX_BAR = 10, 30
 LABEL_W = 8
@@ -95,6 +103,77 @@ def accessory_levels():
     return levels
 
 
+def find_tool(name):
+    """A Homebrew tool's path, also when Homebrew's bin isn't on PATH; None if it isn't installed."""
+    return shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", ""), *HOMEBREW_BINS]))
+
+
+def ideviceinfo(tool, udid, network, *query):
+    """One `ideviceinfo` answer as a dict; {} if the device didn't answer (locked, not trusted)."""
+    out, error = run([tool, "-u", udid, *(["-n"] if network else []), *query, "-x"], text=False)
+    if error or not out:
+        return {}
+    try:
+        info = plistlib.loads(out)
+    except (plistlib.InvalidFileException, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+_idevices = {"at": None, "devices": []}
+
+
+def idevice_levels():
+    """[{name, address, kind, percent, state}] for the iPhones and iPads libimobiledevice reaches
+    over USB or Wi-Fi; [] without it. Asked at most every IDEVICE_SECONDS, then remembered."""
+    now = time.time()
+    if _idevices["at"] is not None and now - _idevices["at"] < IDEVICE_SECONDS:
+        return _idevices["devices"]
+    devices = []
+    ids, info = find_tool("idevice_id"), find_tool("ideviceinfo")
+    if ids and info:
+        seen = set()
+        for network in (False, True):           # USB first: a phone on both is asked over the cable
+            out, _ = run([ids, "-n" if network else "-l"])
+            for udid in (out or "").split():
+                if udid in seen:
+                    continue
+                seen.add(udid)
+                battery = ideviceinfo(info, udid, network, "-q", "com.apple.mobile.battery")
+                percent = battery.get("BatteryCurrentCapacity")
+                if not isinstance(percent, int):
+                    continue
+                about = ideviceinfo(info, udid, network)
+                devices.append({
+                    "name": about.get("DeviceName") or about.get("DeviceClass") or "iPhone",
+                    "address": address_key(about.get("BluetoothAddress")),
+                    "kind": about.get("DeviceClass", ""),
+                    "percent": percent,
+                    "state": "charged" if battery.get("FullyCharged")
+                             else "charging" if battery.get("BatteryIsCharging") else "",
+                })
+    _idevices.update(at=now, devices=devices)
+    return devices
+
+
+def add_idevices(devices):
+    """Give each reachable iPhone's level to its Bluetooth entry, matched by address (or name),
+    and move it in with the connected devices; one that isn't paired over Bluetooth is added."""
+    for phone in idevice_levels():
+        by_address = (d for d in devices if phone["address"] and d.get("address") == phone["address"])
+        by_name = (d for d in devices if name_key(d["name"]) == name_key(phone["name"]))
+        entry = next(by_address, None) or next(by_name, None)
+        if entry:
+            devices.remove(entry)
+        else:
+            entry = {"name": phone["name"], "address": phone["address"], "kind": ""}
+        kind = phone["kind"] if phone["kind"].lower() != entry["name"].lower() else ""  # not "iPhone  iPhone"
+        entry.update(connected=True, batteries=[("Battery", phone["percent"])], state=phone["state"],
+                     kind=entry["kind"] or kind)
+        first_offline = next((i for i, d in enumerate(devices) if not d["connected"]), len(devices))
+        devices.insert(first_offline, entry)
+
+
 def fetch_devices():
     """([device], error) for every paired Bluetooth device, connected ones first."""
     out, error = run(["system_profiler", "-json", "SPBluetoothDataType"])
@@ -133,6 +212,7 @@ def fetch_devices():
                         state = accessory[2] if accessory[2] in ("charging", "charged") else ""
                 devices.append({
                     "name": name,
+                    "address": address_key(attrs.get("device_address")),
                     "connected": connected,
                     "kind": attrs.get("device_minorType", ""),
                     "batteries": batteries,
@@ -148,6 +228,7 @@ def fetch_devices():
               if key not in listed and not any(key.startswith(k) for k in connected_keys)]
     first_offline = next((i for i, d in enumerate(devices) if not d["connected"]), len(devices))
     devices[first_offline:first_offline] = others
+    add_idevices(devices)
     return devices, None
 
 
