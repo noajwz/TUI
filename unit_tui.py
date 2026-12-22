@@ -312,6 +312,10 @@ CATEGORY_ORDER = ["Length", "Area", "Volume", "Mass", "Time", "Temperature", "Sp
                   "Frequency", "Angle", "Angular speed", "Electric current", "Charge", "Voltage", "Resistance",
                   "Conductance", "Capacitance", "Inductance", "Magnetic flux", "Magnetic field", "Amount",
                   "Radioactivity", "Radiation dose", "Light", "Typography", "Ratio", "Currency", "Number"]
+# The list on screen: these five, then every other kind under Extras (^X opens it). CATEGORY_ORDER
+# stays as it is, since pick_category() takes the first kind with matching dimensions in that order.
+MAIN_KINDS = ["Currency", "Temperature", "Time", "Data", "Number"]
+EXTRA_KINDS = [c for c in CATEGORY_ORDER if c not in MAIN_KINDS]
 
 # grams per millilitre, for turning cups and spoons into grams
 INGREDIENTS = {"water": 1.0, "milk": 1.03, "buttermilk": 1.03, "cream": 1.01, "yogurt": 1.03, "yoghurt": 1.03,
@@ -1135,6 +1139,7 @@ HELP = [
     ("⏎", "copy the selected row's number (⇧⏎ or ^Y copies it with its unit)"),
     ("^T", "make the selected row the target"),
     ("Tab ⇧Tab", "next and previous kind of unit"),
+    ("^X", "open or close Extras: every kind beyond Currency, Temperature, Time, Data and Number"),
     ("^S", "swap: convert the result back"),
     ("^P", "precision: 4, 6, 8, 10 or 15 significant digits"),
     ("^U ^W  ← → Home End", "clear the line, delete a word, move in it"),
@@ -1151,7 +1156,8 @@ class App:
         self.sel = 0
         self.top = 0
         self.cat_top = 0
-        self.browse = "Length"
+        self.browse = MAIN_KINDS[0]
+        self.extras = False                # whether the Extras kinds are listed
         self.help = False
         self.example = 0
         self.rates = Rates()
@@ -1278,19 +1284,29 @@ class App:
 
     def draw_body(self, y0, h, w):
         height = h - 1 - y0
-        cats = CATEGORY_ORDER
-        ci = cats.index(self.browse) if self.browse in cats else 0
+        entries = self.kind_list()
+        ci = next((k for k, (_, kind) in enumerate(entries) if kind == self.browse), 0)
         if ci < self.cat_top:
             self.cat_top = ci
         elif ci >= self.cat_top + height:
             self.cat_top = ci - height + 1
-        for k, cat in enumerate(cats[self.cat_top:self.cat_top + height]):
-            here = cat == self.browse
-            self.put(y0 + k, 1, " " + cat, (curses.color_pair(1) | curses.A_REVERSE | curses.A_BOLD) if here
-                     else curses.color_pair(5), CAT_W - 1)
+        self.cat_top = max(0, min(self.cat_top, len(entries) - height))
+        for k, (label, kind) in enumerate(entries[self.cat_top:self.cat_top + height]):
+            here = kind == self.browse
+            if here:
+                attr = curses.color_pair(1) | curses.A_REVERSE | curses.A_BOLD
+            elif kind is None or kind in MAIN_KINDS:
+                attr = curses.color_pair(1) if kind is None else 0
+            else:
+                attr = curses.color_pair(5)
+            self.put(y0 + k, 1, " " + label, attr, CAT_W - 1)
         x0 = CAT_W + 2
         self.put(y0 - 1, x0, self.browse, curses.color_pair(1) | curses.A_BOLD)
         rows = self.rows()
+        if self.browse == "Currency" and self.rates.date is None and not self.rates.busy and not self.text.strip():
+            self.put(y0, x0, "type an amount, like 100 USD to EUR — the ECB's rates are fetched then",
+                     curses.color_pair(5))
+            return
         if not rows:
             self.put(y0, x0, "nothing to show", curses.color_pair(5))
             return
@@ -1316,6 +1332,20 @@ class App:
             if target:
                 self.put(y, w - 2, "◀", base | curses.color_pair(2) | curses.A_BOLD, 1)
 
+    def kind_list(self):
+        """(label, kind) rows of the list: the main kinds, then Extras — every other kind when it
+        is open, or one row naming the extra kind on show when it is closed. The Extras heading
+        itself has no kind."""
+        out = [(k, k) for k in MAIN_KINDS]
+        if self.extras:
+            out.append(("Extras ▾  ^X", None))
+            out += [("  " + k, k) for k in EXTRA_KINDS]
+        elif self.browse in EXTRA_KINDS:
+            out.append((f"Extras ▸ {self.browse}", self.browse))
+        else:
+            out.append(("Extras ▸  ^X", None))
+        return out
+
     def draw_help(self, h, w):
         for k, (keys, what) in enumerate(HELP[:h - 3]):
             y = 2 + k
@@ -1329,7 +1359,8 @@ class App:
         if self.message and time.monotonic() - self.message_at < MESSAGE_SECONDS:
             self.put(y, 0, " " + self.message, self.message_attr)
             return
-        keys = ["↑↓ table", "⏎ copy", "^T target", "Tab kind", "^S swap", "^P digits", "^E example", "F1 help",
+        keys = ["↑↓ table", "⏎ copy", "^T target", "Tab kind", "^X extras", "^S swap", "^P digits", "^E example",
+                "F1 help",
                 "Esc quit" if not self.text else "Esc clear"]
         if self.help:
             keys = ["Esc back"]
@@ -1389,8 +1420,12 @@ class App:
         self.set_text(f"{fmt(r.value, plain=True)} {target}{' ' + ingredient if ingredient else ''} to {unit}")
 
     def cycle_category(self, step):
-        cats = CATEGORY_ORDER
-        i = (cats.index(self.browse) + step) % len(cats) if self.browse in cats else 0
+        """Tab: the next kind in the list — the main five, and the extras while they're open."""
+        cats = MAIN_KINDS + (EXTRA_KINDS if self.extras else [])
+        if self.browse in cats:
+            i = (cats.index(self.browse) + step) % len(cats)
+        else:                                  # on an extra with Extras closed: back to the main five
+            i = 0 if step > 0 else len(cats) - 1
         self.browse = cats[i]
         if self.browse == "Number":
             self.set_text("255")
@@ -1450,6 +1485,10 @@ class App:
                 self.help = True
             elif key == "\t":
                 self.cycle_category(1)
+            elif key == "\x18":                      # ^X
+                self.extras = not self.extras
+                self.cat_top = 0
+                self.say("every other kind of unit is listed under Extras" if self.extras else "Extras closed")
             elif key == "\x04":                      # ^D
                 return False
             elif key.isprintable():
