@@ -20,7 +20,7 @@ script runs on its own with `python3`.
 | `calendar_tui.py` | Apple Calendar in the terminal — month, week, agenda and year views of every account, the year shaded by how busy each day is, read-only |
 | `wiki_reader.py` | One-shot Wikipedia reader that pipes into `less` |
 | `crypto_tui.py` | Live BTC, ETH and XMR prices with braille price charts, volume, and a crosshair to read past prices |
-| `compound_tui.py` | Compound interest calculator — a live stacked graph of deposits against interest, readable year by year |
+| `calculator_tui.py` | Calculator in two tabs — Bits: a number as 8 to 64 bits you can flip, shift and rotate, read as unsigned, signed, hex, bytes in both orders, a character, and an IEEE-754 float taken apart to its exact value; Interest: compound interest with a live stacked graph of deposits against interest |
 | `spotify_chart_tui.py` | The top 100 songs on Spotify as a bar chart — daily, weekly and all time, with rank movement |
 | `spotify_tui.py` | Remote for the Spotify app — play/pause, previous, next, seeking, volume, shuffle, the songs played while open, and the album cover in colour above animated visuals in four styles (decoration, not the real audio) |
 | `election_tui.py` | Every US presidential election since 1788, with the electoral map, results and state-by-state table of each |
@@ -34,7 +34,6 @@ script runs on its own with `python3`.
 | `life_tui.py` | Conway's Game of Life and nine other rules — braille, half-block or big cells, a pattern library with guns and spaceships, RLE files, drawing with the mouse, rewind, and spotting when it settles |
 | `spiro_tui.py` | Spirograph — a toothed wheel rolls round a ring and the pen draws in fine braille lines, layered in colours or a rainbow, with presets, random designs and a demo mode |
 | `clock_tui.py` | A clock with three faces — braille analog, big digits, or a 24-hour sun dial coloured by day, twilight and night — with the date, ISO week, day of the year, the moon's phase, sunrise and sunset, progress through the day, week, month and year, a calendar with week numbers, and world clocks |
-| `bits_tui.py` | Bit explorer — a number as 8 to 64 bits you can flip, shift and rotate, read as unsigned, signed, hex, bytes in both orders, a character, and an IEEE-754 float taken apart to its exact value |
 | `sort_tui.py` | Sorting algorithms animated as bars, like the videos — 37 of them from bubble to bitonic to bogosort, comparisons and writes lit up, races side by side, a demo mode, input shapes and rainbow colours |
 | `sql_tui.py` | SQL scratchpad for SQLite — schema browser, an editor with highlighting and name completion, results you can sort, copy and export; CSV files load as tables, databases open read-only unless asked |
 | `sunken_tui.py` | A roguelike in a drowned city — twelve depths down to the Tide-Heart, a tide that rises and falls, darkness and silence as cover, unidentified vials, shells and rods, tameable beasts, relics and shrine pacts, permadeath and a hall of records |
