@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Terminal UI Minesweeper: clear the field without stepping on a mine.
 
-The fastest time on each standard level, and how many games were played and won there, are kept
-in a small file outside the repository (RECORDS_PATH).
+The board fills the terminal: a level is a mine density (the classic Beginner, Intermediate and
+Expert ones), and a new game is as big as the window. The fastest time on each level and board
+size, and how many games were played and won there, are kept in a small file outside the
+repository (RECORDS_PATH).
 """
 
 import argparse
@@ -13,7 +15,8 @@ import os
 import random
 import time
 
-# key: (name, rows, cols, mines)
+# key: (name, rows, cols, mines). The classic boards; a level plays at their mine density, on a
+# board the size of the window.
 LEVELS = {
     "1": ("Beginner", 9, 9, 10),
     "2": ("Intermediate", 16, 16, 40),
@@ -25,9 +28,11 @@ TICK_MS = 250  # how often the clock repaints while waiting for a key
 RECORDS_PATH = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
                             "minesweeper_tui.json")
 
-# Columns per cell, roomiest first. draw() takes the first that fits, so Expert
-# still plays in an 80-column window, just more tightly packed.
+# Columns per cell, roomiest first. draw() takes the first that fits a --rows/--cols board. A
+# board that fills the window uses 2: two columns by one line is about square in a terminal.
 CELL_WIDTHS = (3, 2)
+FILL_CELL_W = 2
+CHROME_ROWS = 4  # header, box top, box bottom, footer
 
 HIDDEN, FLAG, MINE, WRONG = "■", "⚑", "✱", "✗"
 
@@ -251,11 +256,27 @@ def box_width(cols, cell_w):
     return cols * cell_w + 2 + (cell_w == 2)
 
 
+def density(level_key):
+    _, rows, cols, mines = LEVELS[level_key]
+    return mines / (rows * cols)
+
+
+def fill_size(h, w):
+    """(rows, cols) of the biggest board a h×w window holds, at least 2×2."""
+    return max(2, h - CHROME_ROWS), max(2, (w - 3) // FILL_CELL_W)
+
+
+def mines_for(rows, cols, level_key):
+    """The level's density on a rows×cols board, leaving the first dig and its ring clear."""
+    cells = rows * cols
+    return max(1, min(round(cells * density(level_key)), cells - 9 if cells > 18 else cells - 1))
+
+
 def draw(stdscr, board, cursor, level_name, records=None, result=""):
     """Paint a frame. Returns (top, left, cell_w) of the grid for mouse hits, or None."""
     stdscr.erase()
     h, w = stdscr.getmaxyx()
-    rows_needed = board.rows + 4  # header, box top, grid, box bottom, footer
+    rows_needed = board.rows + CHROME_ROWS
     cell_w = next((cw for cw in CELL_WIDTHS if box_width(board.cols, cw) <= w), None)
     if cell_w is None or h < rows_needed:
         need = f"{box_width(board.cols, CELL_WIDTHS[-1])}×{rows_needed}"
@@ -272,6 +293,14 @@ def draw(stdscr, board, cursor, level_name, records=None, result=""):
     stats = f"{FLAG} {board.mines_left:>3}   ⏱ {board.elapsed():>3}"
     put(stdscr, top, left, title, pair(P_TITLE) | curses.A_BOLD)
     put(stdscr, top, left + box_w - len(stats), stats, curses.A_BOLD)
+    entry = (records or {}).get(title)
+    if entry:                                   # this board's record, between title and clock when it fits
+        best = best_time(records, title)
+        line = (f"best {int(best)}s · " if best is not None else "") + \
+            f"won {entry.get('won', 0)} of {entry.get('played', 0)}"
+        room = box_w - len(title) - len(stats) - 4
+        if len(line) <= room:
+            put(stdscr, top, left + len(title) + 2 + (room - len(line)) // 2, line, curses.A_DIM)
 
     gy = top + 2
     put(stdscr, gy - 1, left, "┌" + "─" * (box_w - 2) + "┐")
@@ -295,12 +324,6 @@ def draw(stdscr, board, cursor, level_name, records=None, result=""):
         msg, attr = HELP, curses.A_DIM
     msg = msg[:w]
     put(stdscr, fy, max(0, (w - len(msg)) // 2), msg, attr | curses.A_BOLD * board.over)
-    entry = (records or {}).get(level_name)
-    if entry and fy + 1 < h:                    # this level's record, under the board when there's room
-        best = best_time(records, level_name)
-        line = (f"best {int(best)}s · " if best is not None else "") + \
-            f"won {entry.get('won', 0)} of {entry.get('played', 0)}"
-        put(stdscr, fy + 1, max(0, (w - len(line)) // 2), line, curses.A_DIM)
     stdscr.refresh()
     return gy, left + 1, cell_w
 
@@ -315,20 +338,26 @@ def run(stdscr, args):
     curses.mousemask(curses.BUTTON1_PRESSED | curses.BUTTON2_PRESSED | curses.BUTTON3_PRESSED)
 
     rng = random.Random(args.seed)
-    name, rows, cols, mines = args.size
+    level, fixed = args.level_key, args.fixed   # fixed: a --rows/--cols board, which doesn't follow the window
 
     def new_board():
-        return Board(rows, cols, mines, rng)
+        """A board for the level; unless fixed, as big as the window is now."""
+        if fixed:
+            return Board(*fixed, rng)
+        rows, cols = fill_size(*stdscr.getmaxyx())
+        return Board(rows, cols, mines_for(rows, cols, level), rng)
 
     records, records_error = load_records()
     counts = args.seed is None              # a seeded board can be replayed, so it isn't a record
     board = new_board()
-    cursor = (rows // 2, cols // 2)
+    cursor = (board.rows // 2, board.cols // 2)
     recorded, result = False, ""
     while True:
+        rows, cols = board.rows, board.cols
+        name = "Custom" if fixed else f"{LEVELS[level][0]} {cols}×{rows}"   # records are kept per size
         if board.over and not recorded:
             recorded = True
-            if name not in (n for n, *_ in LEVELS.values()) or not counts:
+            if fixed or not counts:
                 result = ""                     # custom boards and seeded games aren't recorded
             elif records is None:
                 result = f"  ({records_error})"
@@ -342,10 +371,14 @@ def run(stdscr, args):
                     result = "  New best!" if before is not None else "  First win on this level!"
                 elif board.state == "won":
                     result = f"  Best {int(best_time(records, name))}s."
-        geo = draw(stdscr, board, cursor, name, records, result)
+        geo = draw(stdscr, board, cursor, name.split(" ")[0], records, result)
         key = stdscr.getch()
         if key == ord("q"):
             return
+        if key == curses.KEY_RESIZE and board.state == "ready" and not fixed:
+            board = new_board()                 # nothing dug yet: grow or shrink with the window
+            cursor = (min(cursor[0], board.rows - 1), min(cursor[1], board.cols - 1))
+            continue
         if key in MOVES:
             dr, dc = MOVES[key]
             cursor = (min(max(cursor[0] + dr, 0), rows - 1), min(max(cursor[1] + dc, 0), cols - 1))
@@ -353,12 +386,13 @@ def run(stdscr, args):
             board.dig(cursor)
         elif key == ord("f"):
             board.toggle_flag(cursor)
-        elif key == ord("n"):
+        elif key == ord("n") or (0 <= key < 256 and chr(key) in LEVELS):
+            if key != ord("n"):
+                level, fixed = chr(key), None   # a level fills the window, even after --rows/--cols
             board, recorded, result = new_board(), False, ""
-        elif 0 <= key < 256 and chr(key) in LEVELS:
-            name, rows, cols, mines = LEVELS[chr(key)]
-            board, recorded, result = new_board(), False, ""
-            cursor = (rows // 2, cols // 2)
+            cursor = (min(cursor[0], board.rows - 1), min(cursor[1], board.cols - 1))
+            if key != ord("n"):
+                cursor = (board.rows // 2, board.cols // 2)
         elif key == curses.KEY_MOUSE and geo:
             try:
                 _, mx, my, _, bstate = curses.getmouse()
@@ -381,17 +415,19 @@ def parse_args():
         default="beginner",
         type=str.lower,
         choices=[*LEVEL_NAMES, *LEVELS],
-        help="beginner (9×9), intermediate (16×16) or expert (30×16); or 1/2/3",
+        help="mine density: beginner (12%%), intermediate (16%%) or expert (21%%), or 1/2/3; "
+             "the board fills the window",
     )
-    ap.add_argument("--rows", type=int, help="custom board height")
-    ap.add_argument("--cols", type=int, help="custom board width")
+    ap.add_argument("--rows", type=int, help="a fixed board height instead of filling the window")
+    ap.add_argument("--cols", type=int, help="a fixed board width instead of filling the window")
     ap.add_argument("--mines", type=int, help="custom mine count")
     ap.add_argument("--seed", type=int, help="seed the mine layout, for repeatable games")
     args = ap.parse_args()
 
-    name, rows, cols, mines = LEVELS[LEVEL_NAMES.get(args.level, args.level)]
+    args.level_key = LEVEL_NAMES.get(args.level, args.level)
+    _, rows, cols, mines = LEVELS[args.level_key]
+    args.fixed = None
     if args.rows or args.cols or args.mines:
-        name = "Custom"
         rows, cols = args.rows or rows, args.cols or cols
         if not (2 <= rows <= 99 and 2 <= cols <= 99):
             ap.error("--rows and --cols must be between 2 and 99")
@@ -401,7 +437,7 @@ def parse_args():
             mines = args.mines
         if not 1 <= mines < rows * cols:
             ap.error(f"--mines must be between 1 and {rows * cols - 1} for a {cols}×{rows} board")
-    args.size = (name, rows, cols, mines)
+        args.fixed = (rows, cols, mines)
     return args
 
 

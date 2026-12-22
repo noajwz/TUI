@@ -12,8 +12,18 @@ and its ring clear (just the cell, if the board is too dense for a ring), so the
 flood-fills. `dig()` on a revealed number chords: it opens the neighbours once the flags around it
 match the count, and a wrong flag there loses the game, as it should.
 
-**Records** (best time, played and won per standard level) live in `RECORDS_PATH`
-(`$XDG_CACHE_HOME` or `~/.cache`, `minesweeper_tui.json`), written through a temp file. A game
+**The board fills the window.** `fill_size()` gives the biggest board the terminal holds at
+`FILL_CELL_W` = 2 columns a cell (two columns by one line is about square), and a level is only a
+mine density, taken from the classic board in `LEVELS` (`mines_for()`). A new game (`n`, `1`–`3`)
+takes the window's size at that moment; a resize rebuilds the board only while nothing is dug,
+since mines can't move mid-game, so a window shrunk during a game shows "too small". `--rows` /
+`--cols` / `--mines` make a fixed Custom board that doesn't follow the window, until a level key.
+
+**Records** (best time, played and won per level *and board size*, keyed like `Expert 38×20`,
+because a bigger board at the same density is a longer game; shown in the header line) live in
+`RECORDS_PATH` (`$XDG_CACHE_HOME` or `~/.cache`, `minesweeper_tui.json`), written through a
+temp file. Records from before the board filled the window are keyed by the bare level name and
+are no longer shown. A game
 counts once it ends; custom boards and `--seed` games never count, since a seeded board can be
 replayed. Times are kept to a tenth of a second (`Board.seconds()`) so whole-second ties are
 decided, and shown whole. An unreadable file is reported and never overwritten. To test the
