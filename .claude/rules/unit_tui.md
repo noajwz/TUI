@@ -8,9 +8,14 @@ paths:
 A unit converter driven by one free-text line: `5 ft 11 in to cm`, `72 F`, `1 cup flour to g`,
 `8 L/100km to mpg`, `3 h 20 min / 4`, `0xff to bin`, `100 usd to eur`. The result updates as
 you type; below it, a list of every kind of unit and a table of the value in each unit of the
-current kind (Tab steps through kinds). All printable keys go to the line, so commands are
-control keys (^S swap, ^T make the selected row the target, ^P precision, ^E an example, ^Y
-copy with unit, F1/^G help) and Esc clears, then quits. `curses.raw()` is on so ^S and ^Y reach
+current kind (Tab steps through kinds). The list shows `MAIN_KINDS` (Currency,
+Temperature, Time, Data, Number) and an Extras row; ^X opens Extras to list `EXTRA_KINDS`, every
+other kind, and Tab goes through them only while it is open. A conversion of an extra kind still
+works with Extras closed: its row then reads `Extras ▸ Length`. `CATEGORY_ORDER` is untouched,
+because `pick_category` depends on its order. It opens on Currency, which shows a hint rather
+than a one-row table until rates are fetched. All printable keys go to the line, so commands are
+control keys (^S swap, ^T make the selected row the target, ^X extras, ^P precision, ^E an
+example, ^Y copy with unit, F1/^G help) and Esc clears, then quits. `curses.raw()` is on so ^S and ^Y reach
 it instead of the terminal. `--once "expr"` prints the result, `--table` the whole kind.
 
 - **Dimensions, not lists.** Every unit is a factor times a vector of exponents over `DIMS`
