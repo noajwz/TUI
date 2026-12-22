@@ -21,8 +21,7 @@ script runs on its own with `python3`.
 | `wiki_reader.py` | One-shot Wikipedia reader that pipes into `less` |
 | `crypto_tui.py` | Live BTC, ETH and XMR prices with braille price charts, volume, and a crosshair to read past prices |
 | `calculator_tui.py` | Calculator in two tabs — Bits: a number as 8 to 64 bits you can flip, shift and rotate, read as unsigned, signed, hex, bytes in both orders, a character, and an IEEE-754 float taken apart to its exact value; Interest: compound interest with a live stacked graph of deposits against interest |
-| `spotify_chart_tui.py` | The top 100 songs on Spotify as a bar chart — daily, weekly and all time, with rank movement |
-| `spotify_tui.py` | Remote for the Spotify app — play/pause, previous, next, seeking, volume, shuffle, the songs played while open, and the album cover in colour above animated visuals in four styles (decoration, not the real audio) |
+| `spotify_tui.py` | Remote for the Spotify app — play/pause, previous, next, seeking, volume, shuffle, the songs played while open, the album cover in colour above animated visuals in four styles (decoration, not the real audio), the global top 100 (daily, weekly and all time, with rank movement) as a bar chart you can play songs from, a sleep timer that fades out, and stats of your top artists and songs per week, month and year |
 | `election_tui.py` | Every US presidential election since 1788, with the electoral map, results and state-by-state table of each |
 | `git_glance_tui.py` | Recent commits of GitHub repos at a glance — one feed across every repo, 14-day activity per repo, each branch's lead or lag on the default branch, and each commit's message and changed files |
 | `tx_check.py` | Bitcoin, Dogecoin and Ethereum transactions by hash — recognises the coin, a tab for each, and refreshes to follow the confirmations |
