@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Crypto — live prices and charts for Bitcoin, Ethereum, Dogecoin and Monero, and their
-transactions, in two views.
+"""Crypto — live prices and charts for Bitcoin, Ethereum, Dogecoin and Monero, their transactions,
+and the addresses you keep an eye on, in three views.
 
 Prices has a table, a chart over a day to a year and a crosshair to read past prices off it.
 
@@ -8,6 +8,10 @@ Transactions takes a pasted transaction hash or address (not Monero's, whose blo
 A hash shows its status, amounts, fee and confirmations; the coin is found by looking it up. An
 address shows its balance, what's pending and its latest transactions, and Enter opens one. Each
 coin has its own tab, and `r` checks again. Amounts are shown with what they are worth now.
+
+Saved lists the addresses you saved with s in Transactions, by name, with what each holds, what's
+pending and the total, which Prices shows as well. Names and addresses are kept in
+~/.local/state/crypto_tui/addresses.json, balances aren't.
 
 Enter on a coin's price goes to its transactions and p goes back. With --once, or when the output
 is piped, it prints the prices, or the transaction or address given, and exits instead.
@@ -19,8 +23,11 @@ import datetime
 import hashlib
 import json
 import locale
+import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -48,7 +55,10 @@ DEFAULT_RANGE = 1                              # 7D
 
 REFRESH_SECONDS = 60                           # market data; the free API allows a few calls a minute
 WORTH_SECONDS = 300                            # the same, while they only value transactions
+BOOK_SECONDS = 300                             # saved addresses' balances
 RETRY_SECONDS = 30                             # after a failed chart fetch, so a 429 isn't prolonged
+BOOK_PATH = os.path.expanduser("~/.local/state/crypto_tui/addresses.json")
+NAME_LEN = 24
 TICK_MS = 1000                                 # how long to wait for a key
 PASTE_LEN = 25                                 # characters at once in Prices that are a pasted hash or address
 MIN_W, MIN_H = 60, 20
@@ -140,17 +150,27 @@ def fmt_price(value, currency):
     return symbol(currency) + text
 
 
-def worth_text(markets, currency, coin, value):
-    """What an amount of a coin (in its smallest unit) is worth at the price now, or "" without one."""
+def money_of(markets, coin, value):
+    """An amount of a coin (in its smallest unit) in money at the price now, or None without a price."""
     price = ((markets or {}).get(COIN_IDS[coin]) or {}).get("current_price")
-    if price is None or currency == coin:
-        return ""
-    money = abs(int(value)) / 10 ** UNITS[coin][0] * price
+    return None if price is None or value is None else int(value) / 10 ** UNITS[coin][0] * price
+
+
+def fmt_money(money, currency):
     if currency in COIN_IDS:
-        return f"≈ {fmt_price(money, currency)}"
+        return fmt_price(money, currency)
     if 0 < money < 0.005:
-        return f"< {symbol(currency)}0.01"
-    return f"≈ {symbol(currency)}{money:,.0f}" if money >= 100_000 else f"≈ {symbol(currency)}{money:,.2f}"
+        return f"<{symbol(currency)}0.01"
+    return f"{symbol(currency)}{money:,.0f}" if money >= 100_000 else f"{symbol(currency)}{money:,.2f}"
+
+
+def worth_text(markets, currency, coin, value):
+    """What an amount is worth at the price now, or "" without one."""
+    money = money_of(markets, coin, value)
+    if money is None or currency == coin:
+        return ""
+    text = fmt_money(abs(money), currency)
+    return text.replace("<", "< ") if text.startswith("<") else f"≈ {text}"
 
 
 def fmt_big(value, currency=None):
@@ -928,13 +948,30 @@ def plural(n, word):
     return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
+class Holding:
+    """What an address holds, the change waiting in the mempool, and in how many transactions."""
+
+    def __init__(self, held, change=0, pending=0):
+        self.held, self.change, self.pending = held, change, pending
+
+
+def btc_holding(info):
+    chain, pool = info.get("chain_stats") or {}, info.get("mempool_stats") or {}
+    held, change = (part.get("funded_txo_sum", 0) - part.get("spent_txo_sum", 0) for part in (chain, pool))
+    return Holding(held, change, pool.get("tx_count", 0))
+
+
+def doge_holding(d):
+    return Holding(d.get("balance", 0), d.get("unconfirmed_balance", 0), d.get("unconfirmed_n_tx", 0))
+
+
 class Listing:
     """An address: what it holds and what's pending (`summary(worth)`), and its transactions, pending ones
     first and then newest first. Each item: txid, mined, confirmations, when, net (what it did to
     this address's balance) and double_spend. `cursor` fetches the next page, None at the end."""
 
-    def __init__(self, coin, address, testnet, summary, items, cursor, note=""):
-        self.coin, self.address, self.testnet = coin, address, testnet
+    def __init__(self, coin, address, testnet, holding, summary, items, cursor, note=""):
+        self.coin, self.address, self.testnet, self.holding = coin, address, testnet, holding
         self.summary, self.items, self.cursor, self.note = summary, items, cursor, note
         self.at = datetime.datetime.now()
 
@@ -1084,6 +1121,25 @@ def eth_number(method, address, testnet, tag):
     return (int(value, 16) if value else None), error
 
 
+def eth_state(address, testnet):
+    """(balance, nonce, how many it sent that aren't in a block yet, error) from the node."""
+    held, error = eth_number("eth_getBalance", address, testnet, "latest")
+    nonce, _ = eth_number("eth_getTransactionCount", address, testnet, "latest")
+    queued, _ = eth_number("eth_getTransactionCount", address, testnet, "pending")
+    waiting = max(0, queued - nonce) if queued is not None and nonce is not None else 0
+    return held, nonce, waiting, error
+
+
+def fetch_holding(coin, address):
+    """Just what an address holds, with as few requests as that takes: (Holding, None) or (None, error)."""
+    if coin == "eth":
+        held, _, waiting, error = eth_state(address, False)
+        return (None, error or "no balance") if held is None else (Holding(held, 0, waiting), None)
+    url = f"{api_base(False)}/address/{address}" if coin == "btc" else f"{DOGE_API}/addrs/{address}/balance"
+    d, error = fetch_json(url)
+    return (None, error) if error else ((btc_holding if coin == "btc" else doge_holding)(d), None)
+
+
 def check_address(coin, address, testnet):
     """An address's balance, what's pending and its latest transactions: (Listing, None) or (None, error)."""
     if coin == "btc":
@@ -1091,19 +1147,17 @@ def check_address(coin, address, testnet):
         if error:
             return None, error
         info, items, cursor = page
-        return Listing(coin, address, testnet, lambda worth: render_btc_address(info, address, testnet, worth),
-                       items, cursor), None
+        return Listing(coin, address, testnet, btc_holding(info),
+                       lambda worth: render_btc_address(info, address, testnet, worth), items, cursor), None
     if coin == "doge":
         page, error = cypher_page("doge", address)
         if error:
             return None, error
         d, items, cursor = page
-        return Listing(coin, address, testnet, lambda worth: render_doge_address(d, address, worth), items, cursor), None
+        return Listing(coin, address, testnet, doge_holding(d),
+                       lambda worth: render_doge_address(d, address, worth), items, cursor), None
 
-    held, node_error = eth_number("eth_getBalance", address, testnet, "latest")
-    nonce, _ = eth_number("eth_getTransactionCount", address, testnet, "latest")
-    queued, _ = eth_number("eth_getTransactionCount", address, testnet, "pending")
-    waiting = max(0, queued - nonce) if queued is not None and nonce is not None else 0
+    held, nonce, waiting, node_error = eth_state(address, testnet)
     cypher, items, cursor, note = None, [], None, ""
     if testnet:
         note = "No list of transactions on Sepolia: BlockCypher, where it comes from, has no Sepolia."
@@ -1119,7 +1173,9 @@ def check_address(coin, address, testnet):
                     "contract calls that moved none. Enter shows one in full.")
             if held is None:
                 held = cypher.get("final_balance")
-    return Listing(coin, address, testnet,
+    pool = cypher or {}
+    holding = Holding(held, pool.get("unconfirmed_balance", 0), max(waiting, pool.get("unconfirmed_n_tx", 0)))
+    return Listing(coin, address, testnet, holding if held is not None else None,
                    lambda worth: render_eth_address(address, testnet, held, waiting, nonce, cypher, worth),
                    items, cursor, note), None
 
@@ -1287,10 +1343,11 @@ class Tab:
 
 
 class TxView:
-    def __init__(self, stdscr, testnet, prices):
+    def __init__(self, stdscr, testnet, prices, book):
         self.stdscr = stdscr
         self.testnet = testnet
         self.prices = prices
+        self.book = book
         self.tabs = [Tab(c) for c in coins_for(testnet)]
         self.current = 0
         self.message = ""
@@ -1301,6 +1358,11 @@ class TxView:
 
     def worth(self, coin, value):
         return "" if self.testnet else self.prices.worth(coin, value)      # test coins are worth nothing
+
+    def saved_name(self):
+        """The name the address in this tab is saved under, or None."""
+        listing = self.tab.listing
+        return self.book.name(listing.address) if listing and not self.testnet else None
 
     def select(self, coin):
         """Opens a coin's tab, if it has one here."""
@@ -1330,6 +1392,9 @@ class TxView:
         tab, width = self.tab, self.stdscr.getmaxyx()[1] - 2
         if tab.view == "address":
             head, lines = render_listing(tab.listing, width, self.worth)
+            name = self.saved_name()
+            if name:
+                head = f"{BOLD}{YELLOW}★ {name}{RESET}\n{head}"
             rows = wrap(head, width)
             self.first_item = len(rows)
             rows += [styled(line) for line in lines]
@@ -1403,9 +1468,11 @@ class TxView:
             self.put(h - 2, w - len(right) - 1, right, self.styles["dim"])
         other = "" if self.testnet else f"$ {self.prices.next_currency().upper()}  "
         if tab.view == "address":
-            keys = [f"↑↓ choose  ⏎ open  r refresh  ←→ coin  {other}paste or n new  p prices  q quit",
-                    f"↑↓ ⏎ open  r refresh  ←→ coin  {other}n new  p prices  q quit"]
-            keys.append("↑↓ ⏎ open  r refresh  ←→ coin  n new  p prices")
+            save = "" if self.testnet else "s rename  " if self.saved_name() else "s save  "
+            keys = [f"↑↓ choose  ⏎ open  {save}r refresh  ←→ coin  {other}paste or n new  p prices  q quit",
+                    f"↑↓ ⏎ open  {save}r refresh  ←→ coin  {other}n new  p prices  q quit",
+                    f"↑↓ ⏎ open  {save}r refresh  ←→ coin  n new  p prices",
+                    f"↑↓ ⏎ open  {save}r refresh  n new  p prices"]
         elif tab.listing:
             keys = [f"⌫ back to the address  r refresh  ←→ coin  ↑↓ scroll  {other}n new  p prices  q quit",
                     f"⌫ back  r refresh  ←→ coin  ↑↓ scroll  {other}p prices  q quit"]
@@ -1468,6 +1535,7 @@ class TxView:
         self.current = next(i for i, t in enumerate(self.tabs) if t.coin == coin)
         tab = self.tab
         tab.listing, tab.view, tab.sel, tab.top, tab.check, tab.txid = listing, "address", 0, 0, None, None
+        self.book.note(address, listing.holding)
         waiting = len(listing.pending)
         self.say(f"{plural(len(listing.items), 'transaction')} listed" + (f", {waiting} pending" if waiting else ""),
                  "good")
@@ -1511,6 +1579,7 @@ class TxView:
         chosen = old.items[tab.sel]["txid"] if old.items else None
         change, news = describe_listing(old, listing)
         tab.listing = listing
+        self.book.note(old.address, listing.holding)
         tab.sel = next((k for k, i in enumerate(listing.items) if i["txid"] == chosen), 0)
         self.say(change[0].upper() + change[1:], "good" if news else "dim")
 
@@ -1535,13 +1604,25 @@ class TxView:
             tab.check = result
             self.say(change[0].upper() + change[1:], "good" if better else "dim")
 
-    def prompt(self, label, initial=""):
-        """A line of text typed on the status row, or None on Esc."""
+    def save_address(self):
+        """Asks for a name and saves the address in this tab, or gives a saved one another name."""
+        listing = self.tab.listing
+        if self.testnet:
+            self.say("Testnet addresses aren't saved: their coins are worth nothing")
+            return
+        if self.tab.view != "address":
+            self.say("Open an address to save it")
+            return
+        said = ask_name(self, self.book, listing.coin, listing.address, self.draw)
+        self.say(said, "bad" if said.startswith("Couldn't") else "good")
+
+    def prompt(self, label, initial="", draw=None, limit=None):
+        """A line of text typed on the status row of the view `draw` draws, or None on Esc."""
         buf = list(initial)
         curses.curs_set(1)
         try:
             while True:
-                self.draw()
+                (draw or self.draw)()
                 h, w = self.stdscr.getmaxyx()
                 room = max(1, w - len(label) - 3)
                 text = label + "".join(buf)[-room:]
@@ -1565,7 +1646,7 @@ class TxView:
                         buf.pop()
                 elif key == "\x15":            # Ctrl-U
                     buf.clear()
-                elif isinstance(key, str) and key.isprintable():
+                elif isinstance(key, str) and key.isprintable() and (limit is None or len(buf) < limit):
                     buf.append(key)
         finally:
             curses.curs_set(0)
@@ -1603,6 +1684,8 @@ class TxView:
             self.ask_hash(chr(ch))
         elif ch == ord("n"):
             self.ask_hash(self.pasted_after_n() or "")
+        elif ch in (ord("s"), ord("S")):
+            self.save_address()
         elif tab.view == "address" and ch in (curses.KEY_ENTER, 10, 13):
             self.open_chosen()
         elif ch in (ord("N"), ord("/"), curses.KEY_ENTER, 10, 13):
@@ -1643,6 +1726,19 @@ class TxView:
         return True
 
 
+def ask_name(tx, book, coin, address, draw):
+    """Asks what to call an address and saves it. Returns what to say about it."""
+    old = book.name(address)
+    name = tx.prompt("New name: " if old else "Save it as: ", old or "", draw, NAME_LEN)
+    if name is None:
+        return "Not saved" if not old else "Name kept"
+    name = clean(name).strip() or old or f"My {CHAINS[coin]}"
+    error = book.save(coin, address, name)
+    if error:
+        return error[0].upper() + error[1:]
+    return f"Now called {name}" if old else f"Saved as {name}: F3 lists your addresses"
+
+
 def address_problem(parsed, only, testnet):
     """Why an address can't be looked up here, or None: a mistake in it, the wrong network or coin."""
     coin, its_testnet, why = parsed
@@ -1653,6 +1749,154 @@ def address_problem(parsed, only, testnet):
     if its_testnet is not None and its_testnet != testnet:
         return "That's a testnet address: run with --testnet" if its_testnet else "That's a mainnet address: run without --testnet"
     return None
+
+
+# ---------------------------------------------------------------- saved addresses
+
+
+def read_book():
+    """The saved addresses as [{name, coin, address}], and whether anything in the file was unusable."""
+    try:
+        with open(BOOK_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return [], False
+    except (OSError, ValueError):
+        return [], True
+    out, bad = [], not isinstance(data, list)
+    for e in [] if bad else data:
+        parsed = parse_address(e["address"]) if isinstance(e, dict) and isinstance(e.get("address"), str) else None
+        if not parsed or parsed[0] is None or parsed[1]:
+            bad = True
+        elif not any(o["address"] == parsed[2] for o in out):
+            name = clean(e.get("name") or "").strip()[:NAME_LEN] or shorten(parsed[2], 12)
+            out.append({"name": name, "coin": parsed[0], "address": parsed[2]})
+    return out, bad
+
+
+class Book:
+    """The saved addresses and what they hold. Balances are fetched on a thread, one address after
+    another, so the screen never waits for them, and only kept in memory."""
+
+    def __init__(self):
+        self.entries, _ = read_book()
+        self.holdings = {}           # address -> Holding, the last one that came
+        self.errors = {}             # address -> why the last try failed
+        self.tried = {}              # address -> monotonic time of the last try
+        self.checked = {}            # address -> time of the last answer
+        self.thread = None
+
+    def name(self, address):
+        return next((e["name"] for e in self.entries if e["address"] == address), None)
+
+    def change(self, edit):
+        """Applies `edit` to the list as it is on disk now, since another window may have changed it,
+        and saves it. Returns an error, or None. A file with something unusable in it is kept as .bad."""
+        entries, bad = read_book()
+        edit(entries)
+        tmp = None
+        try:
+            os.makedirs(os.path.dirname(BOOK_PATH), exist_ok=True)
+            if bad:
+                os.replace(BOOK_PATH, BOOK_PATH + ".bad")
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(BOOK_PATH), suffix=".tmp")    # readable by you alone
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(entries, f, indent=1, ensure_ascii=False)
+            os.replace(tmp, BOOK_PATH)
+        except OSError as e:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+            return f"couldn't save: {e.strerror or e}"
+        self.entries = entries
+        return None
+
+    def save(self, coin, address, name):
+        def edit(entries):
+            for e in entries:
+                if e["address"] == address:
+                    e["name"] = name
+                    return
+            entries.append({"name": name, "coin": coin, "address": address})
+        return self.change(edit)
+
+    def forget(self, address):
+        def edit(entries):
+            entries[:] = [e for e in entries if e["address"] != address]
+        return self.change(edit)
+
+    @property
+    def busy(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def note(self, address, holding, error=None):
+        """Keeps an answer about an address, wherever it came from."""
+        self.tried[address] = time.monotonic()
+        if holding:
+            self.holdings[address], self.checked[address] = holding, datetime.datetime.now()
+            self.errors.pop(address, None)
+        elif error:
+            self.errors[address] = error                # the last balance stays
+
+    def refresh(self, force=False):
+        """Starts fetching the balances that are due, unless that is going on already."""
+        now = time.monotonic()
+        due = [e for e in self.entries if force or now - self.tried.get(e["address"], -BOOK_SECONDS) >= BOOK_SECONDS]
+        if not due or self.busy:
+            return
+        self.thread = threading.Thread(target=self.fetch, args=(due,), daemon=True)
+        self.thread.start()
+
+    def fetch(self, entries):
+        for i, e in enumerate(entries):
+            if i:
+                time.sleep(0.4)                         # BlockCypher takes three requests a second
+            try:
+                holding, error = fetch_holding(e["coin"], e["address"])
+            except Exception as x:                      # an answer of another shape: that address's problem only
+                holding, error = None, f"unexpected reply ({type(x).__name__})"
+            self.note(e["address"], holding, error)
+
+    def total(self, markets):
+        """(money, how many addresses it leaves out, {coin: held}, pending transactions, their change in money)."""
+        money = change = 0
+        unknown = pending = 0
+        coins = {}
+        for e in self.entries:
+            holding = self.holdings.get(e["address"])
+            value = money_of(markets, e["coin"], holding.held) if holding else None
+            if value is None:
+                unknown += 1
+            else:
+                money += value
+            if holding:
+                coins[e["coin"]] = coins.get(e["coin"], 0) + holding.held
+                pending += holding.pending
+                change += money_of(markets, e["coin"], holding.change) or 0
+        return money, unknown, coins, pending, change
+
+
+def short_amount(coin, value):
+    """An amount without its unit, to at most 8 decimals."""
+    decimals = UNITS[coin][0]
+    cut = 10 ** (decimals - 8)
+    return fmt_units(-(-value // cut) if value < 0 else value // cut, 8)
+
+
+def pending_text(coin, holding, markets, currency):
+    """What's pending at an address, in words."""
+    text = plural(holding.pending, "transaction") + " pending"
+    if holding.change:
+        text += f": {amount(coin, holding.change, signed=True)} {worth_text(markets, currency, coin, holding.change)}"
+    return text.rstrip()
+
+
+def pad(text, width):
+    """Text cut or filled to exactly `width` columns; names can have wide characters."""
+    if cwidth(text) > width:
+        while text and cwidth(text) > width - 1:
+            text = text[:-1]
+        text += "…"
+    return text + " " * (width - cwidth(text))
 
 
 # ---------------------------------------------------------------- prices, full screen
@@ -1685,7 +1929,8 @@ def put_runs(stdscr, y, x, runs, w):
 
 
 class PriceView:
-    def __init__(self, currency, paint):
+    def __init__(self, currency, paint, book):
+        self.book = book
         self.paint = paint           # draws whichever view is open, to show that something is loading
         self.currencies = CURRENCIES if currency in CURRENCIES else [currency] + CURRENCIES
         self.currency = currency
@@ -1720,7 +1965,7 @@ class PriceView:
         at = self.updated.get(self.currency)
         if not at:
             return f"no {self.currency.upper()} prices"
-        return f"at {self.currency.upper()} prices of {datetime.datetime.fromtimestamp(at):%H:%M}"
+        return f"{self.currency.upper()} prices of {datetime.datetime.fromtimestamp(at):%H:%M}"
 
     def next_currency(self):
         return self.currencies[(self.currencies.index(self.currency) + 1) % len(self.currencies)]
@@ -1814,6 +2059,8 @@ class PriceView:
             else:
                 put(stdscr, row, 18, f"{'—':>14}", w, curses.color_pair(5))
             row += 1
+        if self.book.entries:
+            put_runs(stdscr, row, 0, self.holding_runs(), w)
         row += 1
         put(stdscr, row, 0, "─" * w, w, curses.color_pair(5))
         row += 1
@@ -1854,10 +2101,31 @@ class PriceView:
                                         ("  r retry  q quit", curses.color_pair(5))], w)
         else:
             other = self.next_currency().upper()
-            keys = ["↑↓ coin", "⏎ transactions", "1-5 range", "←→ inspect", "space hide", f"c {other}", "r refresh", "q quit"]
-            if sum(len(k) + 2 for k in keys) >= w:
-                keys = ["↑↓ coin", "⏎ transactions", "1-5 range", "←→ inspect", f"c {other}", "q quit"]
+            keys = ["↑↓ coin", "⏎ transactions", "s saved", "1-5 range", "←→ inspect", "space hide", f"c {other}",
+                    "r refresh", "q quit"]
+            for spare in ("space hide", "r refresh", "←→ inspect", "q quit"):
+                if sum(len(k) + 2 for k in keys) >= w:
+                    keys.remove(spare)
             put_runs(stdscr, h - 1, 0, [(f" {k} ", curses.color_pair(5)) for k in keys], w)
+
+    def holding_runs(self):
+        """The line on the saved addresses: their total, what's pending, and each coin's part."""
+        dim, cur, markets = curses.color_pair(5), self.currency, self.markets.get(self.currency)
+        money, unknown, coins, pending, change = self.book.total(markets)
+        if unknown == len(self.book.entries):
+            text = "loading…" if self.book.busy else "unknown for now" if markets else "no prices to value it"
+            return [("   you hold  ", dim), (text, dim)]
+        runs = [("   you hold  ", dim), (fmt_money(money, cur), curses.A_BOLD)]
+        if unknown:
+            runs.append((f" + {unknown} unknown", dim))
+        if pending:
+            sign = "+" if change > 0 else "−" if change < 0 else ""
+            runs.append((f"   ⧗ {pending} pending" + (f" {sign}{fmt_money(abs(change), cur)}" if change else ""),
+                         curses.color_pair(3)))
+        for coin in CHAINS:
+            if coin in coins:
+                runs += [(f"   {coin.upper()} ", dim), (short_amount(coin, coins[coin]), curses.A_NORMAL)]
+        return runs
 
     def draw_chart(self, stdscr, chart, row, chart_h, plot_w, show_volume, w):
         prices, volumes = chart
@@ -1998,13 +2266,151 @@ class PriceView:
         return True
 
 
+# ---------------------------------------------------------------- saved, full screen
+
+
+class SavedView:
+    """The saved addresses: name, balance, worth and what's pending, with a total."""
+
+    def __init__(self, app):
+        self.app, self.stdscr, self.book, self.prices = app, app.stdscr, app.book, app.prices
+        self.sel = self.top = 0
+        self.message = ""
+        self.asking = None           # the address to forget, once y is pressed
+
+    @property
+    def entry(self):
+        entries = self.book.entries
+        self.sel = max(0, min(self.sel, len(entries) - 1))
+        return entries[self.sel] if entries else None
+
+    def draw(self):
+        scr, dim = self.stdscr, curses.color_pair(5)
+        scr.erase()
+        h, w = scr.getmaxyx()
+        if h < MIN_H or w < MIN_W:
+            put(scr, 0, 0, f"Window too small ({w}×{h}), need {MIN_W}×{MIN_H}.", w)
+            scr.refresh()
+            return
+        cur, markets = self.prices.currency, self.prices.markets.get(self.prices.currency)
+        state = self.prices.loading or ("loading balances…" if self.book.busy else self.prices.age())
+        draw_views(scr, "saved", state, w)
+        chosen, entries = self.entry, self.book.entries
+        if not entries:
+            for y, text in ((3, "No addresses saved yet."), (5, "Paste one here to open it, then press s to save it under a name."),
+                            (6, "Its balance then shows here and in Prices."),
+                            (8, "Saved balances are asked for again every 5 minutes: Bitcoin's from"),
+                            (9, "Blockstream, Dogecoin's from BlockCypher, Ethereum's from a public node.")):
+                put(scr, y, 2, text, w, 0 if y == 3 else dim)
+        else:
+            self.draw_list(h, w, chosen, entries, markets, cur)
+        put(scr, h - 2, 1, self.message, w, curses.color_pair(3))
+        keys = [f"↑↓ choose  ⏎ open  e rename  x forget  r refresh  $ {self.prices.next_currency().upper()}  n new  p prices  q quit",
+                "↑↓ ⏎ open  e rename  x forget  r refresh  n new  p prices"]
+        if not entries:
+            keys = ["paste or n new address  p prices  q quit"]
+        put(scr, h - 1, 1, next((k for k in keys if cwidth(k) + 2 <= w), keys[-1]), w, dim)
+        scr.refresh()
+
+    def draw_list(self, h, w, chosen, entries, markets, cur):
+        scr, dim = self.stdscr, curses.color_pair(5)
+        cells = []
+        for e in entries:
+            holding = self.book.holdings.get(e["address"])
+            money = money_of(markets, e["coin"], holding.held) if holding else None
+            waiting = "?" if e["address"] in self.book.errors else "…" if self.book.busy else "?"
+            cells.append((short_amount(e["coin"], holding.held) if holding else waiting,
+                          fmt_money(money, cur) if money is not None else "—", holding))
+        money, unknown, _, pending, _ = self.book.total(markets)
+        total = fmt_money(money, cur) if unknown < len(entries) else "—"
+        bal_w = max(12, *(len(c[0]) for c in cells))
+        val_w = max(10, len(total), *(len(c[1]) for c in cells))
+        name_w = max(8, min(NAME_LEN + 1, w - (3 + 2 + 5 + 1 + bal_w + 2 + val_w + 1)))
+        put(scr, 2, 0, f"   {'  name':<{name_w + 2}}{'coin':<5} {'balance':>{bal_w}}  {'worth':>{val_w}}", w, dim)
+        page = h - 3 - 8                    # a rule and the total, the address and two lines on it, message, keys
+        self.top = max(self.sel - page + 1, min(self.top, self.sel))
+        self.top = max(0, min(self.top, len(entries) - page))
+        for y, (e, (balance, worth, holding)) in enumerate(list(zip(entries, cells))[self.top:self.top + page], 3):
+            here = e is chosen
+            attr = curses.A_BOLD | curses.color_pair(1) if here else 0
+            put(scr, y, 0, " ▶ " if here else "   ", w, attr)
+            if holding and holding.pending:
+                put(scr, y, 3, "⧗", w, curses.color_pair(3) | curses.A_BOLD)
+            put(scr, y, 5, f"{pad(e['name'], name_w)}{e['coin'].upper():<5} ", w, attr)
+            x = 5 + name_w + 6
+            stale = e["address"] in self.book.errors
+            put(scr, y, x, f"{balance:>{bal_w}}  {worth:>{val_w}}", w,
+                dim if stale or not holding else curses.A_BOLD if here else 0)
+        y = 3 + min(page, len(entries))
+        end = 5 + name_w + 6 + bal_w + 2 + val_w
+        put(scr, y, 5, "─" * (end - 5), w, dim)
+        room, label = end - 5 - len(total) - 1, "total"
+        shown = f"  ({self.top + 1}–{self.top + page} of {len(entries)} shown)" if len(entries) > page else ""
+        for part in (f", without {unknown} unknown" if unknown else "", f", {pending} pending" if pending else "", shown):
+            if len(label + part) <= room:
+                label += part
+        put(scr, y + 1, 5, label, w, dim)
+        put(scr, y + 1, end - len(total), total, w, curses.A_BOLD)
+
+        address, holding = chosen["address"], self.book.holdings.get(chosen["address"])
+        put(scr, h - 5, 1, address, w, curses.color_pair(1))
+        if holding:
+            text = f"{amount(chosen['coin'], holding.held)}, checked {self.book.checked[address]:%H:%M}"
+            put(scr, h - 4, 1, text, w, dim)
+            if holding.pending:
+                put(scr, h - 3, 1, "⧗ " + pending_text(chosen["coin"], holding, markets, cur), w, curses.color_pair(3))
+            else:
+                put(scr, h - 3, 1, "nothing pending", w, dim)
+        if address in self.book.errors:
+            put(scr, h - 4, 1, pad(f"last check failed: {self.book.errors[address]}", w - 3), w, curses.color_pair(4))
+
+    def handle(self, key):
+        """Returns False to quit."""
+        asked, self.asking, self.message = self.asking, None, ""
+        entry = self.entry
+        if asked:
+            if key in (ord("y"), ord("Y")):
+                name = self.book.name(asked)
+                error = self.book.forget(asked)
+                self.message = f"Not forgotten: {error}" if error else f"Forgot {name}"
+            else:
+                self.message = "Kept"
+            return True
+        if key in (ord("q"), ord("Q")):
+            return False
+        if key in (ord("n"), ord("N"), ord("/")):
+            self.app.show("tx")
+            self.app.tx.ask_hash()
+        elif not entry:
+            pass
+        elif key in (curses.KEY_UP, ord("k")):
+            self.sel -= 1
+        elif key in (curses.KEY_DOWN, ord("j")):
+            self.sel += 1
+        elif key in (curses.KEY_HOME, ord("g")):
+            self.sel = 0
+        elif key in (curses.KEY_END, ord("G")):
+            self.sel = len(self.book.entries) - 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            self.app.show("tx")
+            self.app.tx.open_address((entry["coin"], None, entry["address"]))
+        elif key == ord("e"):
+            self.message = ask_name(self.app.tx, self.book, entry["coin"], entry["address"], self.draw)
+        elif key == ord("x"):
+            self.asking = entry["address"]
+            self.message = f"Forget {entry['name']}? y to forget it, any other key to keep it"
+        elif key == ord("r"):
+            self.book.refresh(force=True)
+        return True
+
+
 # ---------------------------------------------------------------- app
 
 
 def draw_views(stdscr, current, status, w, attr=None):
-    """The first row of both views: which there are, and what state the prices are in."""
+    """The first row of every view: which there are, and what state the prices are in."""
     x = 1
-    for key, name in (("prices", "Prices"), ("tx", "Transactions")):
+    for key, name in (("prices", "Prices"), ("tx", "Transactions"), ("saved", "Saved")):
         text = f" {name} "
         put(stdscr, 0, x, text, w, curses.color_pair(1) | curses.A_BOLD | (curses.A_REVERSE if key == current else 0))
         x += len(text) + 1
@@ -2013,38 +2419,59 @@ def draw_views(stdscr, current, status, w, attr=None):
 
 
 class App:
-    """The two views, and going from one to the other."""
+    """The three views, and going from one to another."""
 
     def __init__(self, stdscr, args):
         self.stdscr = stdscr
         self.view = "prices"
-        self.prices = PriceView(args.currency, self.draw)
-        self.tx = TxView(stdscr, args.testnet, self.prices)
+        self.book = Book()
+        self.prices = PriceView(args.currency, self.draw, self.book)
+        self.tx = TxView(stdscr, args.testnet, self.prices, self.book)
+        self.saved = SavedView(self)
 
     def draw(self):
         if self.view == "prices":
             self.prices.draw(self.stdscr)
             self.stdscr.refresh()
         else:
-            self.tx.draw()
+            (self.tx if self.view == "tx" else self.saved).draw()
 
     def refresh(self):
+        """Fetches what the open view shows and is due. The saved addresses are only sent out while
+        their balances are on screen."""
         if self.view == "prices":
             self.prices.refresh_markets()
             self.prices.refresh_chart()
         elif not self.tx.testnet:
             self.prices.refresh_markets(every=WORTH_SECONDS)
+        if self.view != "tx":
+            self.book.refresh()
 
     def show(self, view):
         """Opens a view on the coin the other one was on."""
-        if view == "tx" and self.view != "tx":
-            self.tx.select(self.prices.coin[1].lower())
-        elif view == "prices" and self.view != "prices":
-            self.prices.selected = next(i for i, c in enumerate(COINS) if c[1].lower() == self.tx.tab.coin)
+        if view == self.view:
+            return
+        self.saved.asking = None
+        if self.view == "prices":
+            coin = self.prices.coin[1].lower()
+        elif self.view == "tx":
+            coin = self.tx.tab.coin
+        else:
+            coin = self.saved.entry["coin"] if self.saved.entry else None
+        if view == "saved":
+            if self.tx.testnet:
+                self.tx.say("Saved addresses are on the main networks: run without --testnet for them")
+                self.prices.note = self.tx.message
+                return
+            self.saved.message = ""
+        elif view == "tx" and coin:
+            self.tx.select(coin)
+        elif view == "prices" and coin:
+            self.prices.selected = next(i for i, c in enumerate(COINS) if c[1].lower() == coin)
         self.view = view
 
     def pasted(self, key):
-        """The text, if a hash or address was pasted into Prices, where its characters are all keys
+        """The text, if a hash or address was pasted into Prices or Saved, where its characters are all keys
         (the q in bc1q… would quit). A paste arrives at once, so the rest is already waiting;
         anything shorter goes back to be read as keys."""
         def letter(k):
@@ -2076,19 +2503,29 @@ class App:
             self.show("prices")
         elif key == curses.KEY_F2:
             self.show("tx")
+        elif key == curses.KEY_F3:
+            self.show("saved")
         elif key == ord("$"):
             self.prices.currency = self.prices.next_currency()
+        elif self.view != "prices" and key in (ord("p"), ord("P")) and not self.saved.asking:
+            self.show("prices")
         elif self.view == "tx":
-            if key in (ord("p"), ord("P")):
-                self.show("prices")
+            tab = self.tx.tab
+            if tab.view == "address" and key in (curses.KEY_BACKSPACE, 127, 8, 27) and self.tx.saved_name():
+                self.saved.sel = next(i for i, e in enumerate(self.book.entries) if e["address"] == tab.listing.address)
+                self.show("saved")
             else:
                 return self.tx.handle(key)
         else:
             self.prices.note = ""
-            text = self.pasted(key)
+            text = None if self.saved.asking else self.pasted(key)
             if text:
                 self.show("tx")
                 self.tx.ask_hash(text)
+            elif self.view == "saved":
+                return self.saved.handle(key)
+            elif key in (ord("s"), ord("S")):
+                self.show("saved")
             elif key in (curses.KEY_ENTER, 10, 13):
                 if self.prices.coin[1].lower() in CHAINS:
                     self.show("tx")
@@ -2114,6 +2551,8 @@ def run(stdscr, args):
     app = App(stdscr, args)
     app.prices.range_i = next(i for i, r in enumerate(RANGES) if r[1].lower() == args.range.lower())
     app.prices.selected = next(i for i, c in enumerate(COINS) if c[1] == (args.coin or "BTC"))
+    if args.saved:
+        app.show("saved")
     if args.tx or args.testnet or args.what:
         app.show("tx")
     if args.what:
@@ -2149,6 +2588,36 @@ def print_prices(currency):
         print(f"{bold}{sym:<5}{reset}{name:<11}{bold}{fmt_price(m.get('current_price'), currency):>14}"
               f"{reset}{''.join(cells)}   {color}{sparkline(spark, 28)}{reset}")
     return 0
+
+
+def print_saved(currency):
+    """Prints the saved addresses with their balances, asked for one after another."""
+    book = Book()
+    if not book.entries:
+        print("No addresses saved: open one in the full screen and press s.", file=sys.stderr)
+        return 1
+    markets, err = fetch_markets(currency)
+    if err:
+        print(f"No values in {currency.upper()}: {err}", file=sys.stderr)
+    book.fetch(book.entries)
+    name_w = max(cwidth(e["name"]) for e in book.entries)
+    for e in book.entries:
+        holding = book.holdings.get(e["address"])
+        if holding:
+            money = money_of(markets, e["coin"], holding.held)
+            text = f"{amount(e['coin'], holding.held):>28}  {fmt_money(money, currency) if money is not None else '—':>14}"
+        else:
+            text = f"{'?':>28}  {'—':>14}"
+        print(f"{pad(e['name'], name_w)}  {text}  {e['address']}")
+        if holding and holding.pending:
+            print(f"{'':{name_w}}  ⧗ {pending_text(e['coin'], holding, markets, currency)}")
+        if e["address"] in book.errors:
+            print(f"{e['name']}: {book.errors[e['address']]}", file=sys.stderr)
+    money, unknown, *_ = book.total(markets)
+    if unknown < len(book.entries):
+        print(f"{pad('total', max(5, name_w))}  {'':>28}  {fmt_money(money, currency):>14}"
+              + (f"  without {unknown} unknown" if unknown else ""))
+    return 1 if book.errors else 0
 
 
 def print_tx(text, coin, testnet, currency):
@@ -2206,6 +2675,7 @@ def main():
     parser.add_argument("what", nargs="?", metavar="hash-or-address",
                         help="open a transaction hash (64 hex characters, after 0x for Ethereum) or an address")
     parser.add_argument("--tx", action="store_true", help="start in Transactions")
+    parser.add_argument("--saved", action="store_true", help="start in Saved, or with --once print it")
     parser.add_argument("--currency", default=CURRENCIES[0], type=str.lower,
                         help=f"quote currency, e.g. usd, eur, gbp (default {CURRENCIES[0]})")
     parser.add_argument("-c", "--coin", choices=[c[1] for c in COINS], type=str.upper,
@@ -2217,6 +2687,8 @@ def main():
     parser.add_argument("--once", action="store_true",
                         help="print the prices, or the transaction or address given, and exit")
     args = parser.parse_args()
+    if args.saved and (args.what or args.tx or args.testnet):
+        parser.error("--saved goes with neither a hash or address, --tx nor --testnet")
     if args.coin == "XMR" and (args.what or args.tx or args.testnet):
         parser.error("Monero has prices only: its blockchain hides addresses and amounts")
     if args.testnet and args.coin == "DOGE":
@@ -2226,7 +2698,7 @@ def main():
             raise SystemExit(print_tx(args.what, args.coin and args.coin.lower(), args.testnet, args.currency))
         if args.tx or args.testnet:
             parser.error("give a transaction hash or an address to print")
-        raise SystemExit(print_prices(args.currency))
+        raise SystemExit((print_saved if args.saved else print_prices)(args.currency))
     locale.setlocale(locale.LC_ALL, "")
     curses.set_escdelay(25)
     try:

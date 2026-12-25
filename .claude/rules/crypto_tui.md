@@ -5,15 +5,15 @@ paths:
 
 # crypto_tui.py
 
-Two views in one window (`App`): **Prices** (`PriceView`) and **Transactions** (`TxView`, which was
-`tx_check.py`). They share the first row (`draw_views()`), the colour pairs and the loop in `run()`.
+Three views in one window (`App`): **Prices** (`PriceView`), **Transactions** (`TxView`, which was
+`tx_check.py`) and **Saved** (`SavedView`, addresses by name). They share the first row (`draw_views()`), the colour pairs and the loop in `run()`.
 
-- **Going between them** keeps the coin (`App.show()`): Enter on a price, `p` back, or F1/F2. XMR
+- **Going between them** keeps the coin (`App.show()`): Enter on a price, `p` back, or F1/F2/F3. XMR
   has prices only, since its blockchain hides addresses and amounts; Enter there says so, and that
   note goes before an error on the last row.
 - **Keys belong to a view**: the digits and `c` are Prices keys, but start a pasted hash in
   Transactions, so `$` is what changes the currency in both.
-- **A paste into Prices goes to Transactions** (`App.pasted()`): its characters are all keys there,
+- **A paste into Prices or Saved goes to Transactions** (`App.pasted()`): its characters are all keys there,
   and the q of a bc1q… address would quit. 25 or more letters and digits already waiting are a paste,
   unless it's a key held down; fewer go back with `ungetch`.
 - **Amounts are valued at the price now**, not the day's, and the first row says which prices
@@ -109,3 +109,24 @@ Testing: real addresses from the chain (bc1p, bc1q, 1, 3) must all parse and eac
 character changed must not; EIP-55's own examples, Keccak of "" and "abc"; a pending address from
 `/mempool/recent` (mainnet and testnet, including an n… one pasted in tmux); "load more" with no
 transaction twice; `--once` with each coin and the refusals.
+
+## Saved addresses
+
+`s` in Transactions saves the open address under a name (or renames it); Saved lists them with
+balance, worth, what's pending and a total, and Prices has a "you hold" line once there are any.
+
+- **Only names and addresses are written** (`~/.local/state/crypto_tui/addresses.json`, readable by
+  the user alone); balances stay in memory. An address links a person to their money: don't log
+  it, and don't put real ones in the repo, tests' output or commit messages.
+- **`Book.change()` reads the file again before each edit**, so two windows don't undo each other,
+  and writes through a temp file. `read_book()` runs every address through `parse_address()`; when
+  something in the file is unusable the old file is kept as `.bad` at the next save.
+- **Balances come on a thread**, one address after another, 0.4 s apart (BlockCypher allows three
+  requests a second), each at most every `BOOK_SECONDS`, and only while Prices or Saved is open.
+  `fetch_holding()` is the light request; a full lookup in Transactions updates the same `Holding`.
+  A failed one keeps the last balance, dimmed, and the total says how many it has to leave out.
+- Mainnet only: `--testnet` has no Saved. Plain `--once` doesn't ask for balances; `--saved` does.
+- Backspace on a saved address goes to Saved. Forgetting one asks first; only y does it.
+
+Testing: always with `HOME=<scratch>`, `fetch_markets`/`fetch_chart` replaced, and `fetch_holding`
+too for pending and failing ones. Check 60×20, more addresses than fit, and a name in Japanese.
