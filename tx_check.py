@@ -3,12 +3,16 @@
 amounts, fee and confirmations. The coin is found by looking the hash up, each coin has its own tab,
 and `r` checks again, so a transaction can be kept open until it has enough confirmations.
 
-With --once, or when the output is piped, it prints the transaction and exits instead.
+Paste an address instead to see its balance, what's pending (in the mempool, or sent from it and
+not yet in a block) and its latest transactions, pending first; Enter opens one, Backspace goes back.
+
+With --once, or when the output is piped, it prints the transaction or address and exits instead.
 """
 
 import argparse
 import curses
 import datetime
+import hashlib
 import json
 import locale
 import re
@@ -21,8 +25,11 @@ USER_AGENT = "tx-check/1.0"
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 COINS = {"btc": "Bitcoin", "doge": "Dogecoin", "eth": "Ethereum"}
-DOGE_API = "https://api.blockcypher.com/v1/doge/main"
+CYPHER_API = "https://api.blockcypher.com/v1"
+DOGE_API = f"{CYPHER_API}/doge/main"
 DOGE_LIST_LIMIT = 50  # inputs/outputs asked for per transaction; the API defaults to 20
+ADDRESS_LIMIT = 50    # BlockCypher entries asked for per page of an address
+UNITS = {"btc": (8, "BTC"), "doge": (8, "DOGE"), "eth": (18, "ETH")}
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -517,6 +524,395 @@ def find(digits, has_prefix, first, testnet, progress=lambda coin: None):
     return None, None, "; ".join(parts + failed)      # a chain that didn't answer isn't a "not found"
 
 
+# -- addresses --
+
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+B58_VERSIONS = {0x00: ("btc", False), 0x05: ("btc", False), 0x6F: ("btc", True), 0xC4: ("btc", True),
+                0x1E: ("doge", False), 0x16: ("doge", False)}
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+ETH_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+KECCAK_RC = (0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+             0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+             0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+             0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+             0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+             0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008)
+KECCAK_ROT = ((0, 36, 3, 41, 18), (1, 44, 10, 45, 2), (62, 6, 43, 15, 61), (28, 55, 25, 21, 56), (27, 20, 39, 8, 14))
+MASK64 = (1 << 64) - 1
+
+
+def base58check(text):
+    """The payload of a Base58Check string, or None if a character or the checksum is wrong."""
+    n = 0
+    for c in text:
+        if c not in B58:
+            return None
+        n = n * 58 + B58.index(c)
+    raw = b"\0" * (len(text) - len(text.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    if len(raw) < 5:
+        return None
+    body = raw[:-4]
+    return body if hashlib.sha256(hashlib.sha256(body).digest()).digest()[:4] == raw[-4:] else None
+
+
+def bech32_polymod(values):
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ v
+        for i, g in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            if top >> i & 1:
+                chk ^= g
+    return chk
+
+
+def segwit(text):
+    """(network prefix, witness version) of a valid bc1… or tb1… address, or None (BIP 173 and 350)."""
+    if text not in (text.lower(), text.upper()):
+        return None
+    text = text.lower()
+    pos = text.rfind("1")
+    hrp, data = text[:pos], [BECH32.find(c) for c in text[pos + 1:]]
+    if hrp not in ("bc", "tb") or len(text) > 90 or len(data) < 7 or -1 in data or data[0] > 16:
+        return None
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    if bech32_polymod(expanded + data) != (1 if data[0] == 0 else 0x2BC830A3):
+        return None
+    acc, bits, program = 0, 0, []
+    for v in data[1:-6]:
+        acc, bits = acc << 5 | v, bits + 5
+        while bits >= 8:
+            bits -= 8
+            program.append(acc >> bits & 0xFF)
+    if bits >= 5 or acc & ((1 << bits) - 1):
+        return None
+    if not 2 <= len(program) <= 40 or (data[0] == 0 and len(program) not in (20, 32)):
+        return None
+    return hrp, data[0]
+
+
+def keccak256(data):
+    """Ethereum's hash: the original Keccak, which hashlib's sha3_256 is not (it pads differently)."""
+    def rol(v, n):
+        return (v << n | v >> (64 - n)) & MASK64 if n else v
+
+    rate = 136
+    block = bytearray(data) + b"\x01"
+    block += b"\0" * (-len(block) % rate)
+    block[-1] |= 0x80
+    a = [0] * 25
+    for off in range(0, len(block), rate):
+        for i in range(rate // 8):
+            a[i] ^= int.from_bytes(block[off + 8 * i:off + 8 * i + 8], "little")
+        for rc in KECCAK_RC:
+            c = [a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] for x in range(5)]
+            d = [c[(x - 1) % 5] ^ rol(c[(x + 1) % 5], 1) for x in range(5)]
+            a = [a[i] ^ d[i % 5] for i in range(25)]
+            b = [0] * 25
+            for x in range(5):
+                for y in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = rol(a[x + 5 * y], KECCAK_ROT[x][y])
+            a = [(b[i] ^ (~b[(i + 1) % 5 + 5 * (i // 5)] & b[(i + 2) % 5 + 5 * (i // 5)])) & MASK64 for i in range(25)]
+            a[0] ^= rc
+    return b"".join(v.to_bytes(8, "little") for v in a[:4])
+
+
+def eip55(digits):
+    """The 40 hex digits of an Ethereum address in their checksum capitals (EIP-55)."""
+    digits = digits.lower()
+    mix = keccak256(digits.encode()).hex()
+    return "".join(c.upper() if int(mix[i], 16) >= 8 else c for i, c in enumerate(digits))
+
+
+def parse_address(text):
+    """(coin, testnet, address) for an address (testnet None when it can't tell, as on Ethereum),
+    (None, None, why) for one with a mistake in it, or None if it doesn't look like an address."""
+    text = text.strip()
+    if ETH_ADDRESS_RE.match(text):
+        digits = text[2:]
+        if digits not in (digits.lower(), digits.upper()) and eip55(digits) != digits:
+            return None, None, "that Ethereum address's capitals don't match its checksum: is there a typo?"
+        return "eth", None, "0x" + digits.lower()
+    if text.lower().startswith(("bc1", "tb1")):
+        found = segwit(text)
+        if not found:
+            return None, None, "not a valid Bitcoin address: its checksum doesn't match, is there a typo?"
+        return "btc", found[0] == "tb", text.lower()
+    if 25 <= len(text) <= 35 and all(c in B58 for c in text):
+        body = base58check(text)
+        if body is None or len(body) != 21:
+            return None, None, "not a valid address: its checksum doesn't match, is there a typo?"
+        if body[0] not in B58_VERSIONS:
+            return None, None, "an address of a coin this doesn't cover"
+        return (*B58_VERSIONS[body[0]], text)
+    return None
+
+
+def amount(coin, value, signed=False):
+    """An exact amount in a coin, with + or − in front when `signed`."""
+    decimals, unit = UNITS[coin]
+    sign = ("+" if value > 0 else "−" if value < 0 else " ") if signed else ("-" if value < 0 else "")
+    return f"{sign}{fmt_units(abs(value), decimals, trim=coin == 'eth')} {unit}"
+
+
+def plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+class Listing:
+    """An address: what it holds and what's pending (rendered), and its transactions, pending ones
+    first and then newest first. Each item: txid, mined, confirmations, when, net (what it did to
+    this address's balance) and double_spend. `cursor` fetches the next page, None at the end."""
+
+    def __init__(self, coin, address, testnet, summary, items, cursor, note=""):
+        self.coin, self.address, self.testnet = coin, address, testnet
+        self.summary, self.items, self.cursor, self.note = summary, items, cursor, note
+        self.at = datetime.datetime.now()
+
+    @property
+    def pending(self):
+        return [i for i in self.items if not i["mined"]]
+
+    def add(self, items):
+        seen = {i["txid"] for i in self.items}
+        self.items += [i for i in items if i["txid"] not in seen]
+
+
+def btc_items(txs, address, tip):
+    items = []
+    for tx in txs:
+        st = tx.get("status") or {}
+        height = st.get("block_height")
+        mined = bool(st.get("confirmed"))
+        got = sum(v.get("value") or 0 for v in tx.get("vout", []) if v.get("scriptpubkey_address") == address)
+        paid = sum((v.get("prevout") or {}).get("value") or 0 for v in tx.get("vin", [])
+                   if (v.get("prevout") or {}).get("scriptpubkey_address") == address)
+        items.append({"txid": tx["txid"], "mined": mined, "double_spend": False,
+                      "confirmations": max(1, tip - height + 1) if mined and tip and height else None,
+                      "when": fmt_time(st["block_time"])[:16] if st.get("block_time") else "", "net": got - paid})
+    return items
+
+
+def btc_page(address, testnet, cursor=None):
+    """(address stats or None, items, next cursor), or an error. Blockstream lists the mempool's
+    transactions and then the chain's 25 at a time; a page after the first goes on from a txid."""
+    base = f"{api_base(testnet)}/address/{address}"
+    info = None
+    if cursor:
+        txs, error = fetch_json(f"{base}/txs/chain/{cursor}")
+    else:
+        info, error = fetch_json(base)
+        if not error:
+            txs, error = fetch_json(f"{base}/txs")
+    if error:
+        return None, error
+    try:
+        tip = fetch_tip_height(testnet)
+    except (urllib.error.URLError, ValueError, TimeoutError, OSError):
+        tip = None
+    items = btc_items(txs, address, tip)
+    mined = [i for i in items if i["mined"]]
+    return (info, items, mined[-1]["txid"] if len(mined) >= 25 else None), None
+
+
+def render_btc_address(info, address, testnet):
+    chain, pool = info.get("chain_stats") or {}, info.get("mempool_stats") or {}
+    held = chain.get("funded_txo_sum", 0) - chain.get("spent_txo_sum", 0)
+    coming = pool.get("funded_txo_sum", 0) - pool.get("spent_txo_sum", 0)
+    out = [f"{BOLD}{CYAN}Address {address}{RESET}",
+           f"{DIM}Bitcoin {'testnet' if testnet else 'mainnet'} · "
+           f"https://blockstream.info/{'testnet/' if testnet else ''}address/{address}{RESET}",
+           "=" * min(78, len(address) + 8), "",
+           f"{BOLD}Balance:{RESET}  {amount('btc', held)}"]
+    out += pending_lines("btc", pool.get("tx_count", 0), coming, held)
+    out.append(f"{BOLD}Received:{RESET} {amount('btc', chain.get('funded_txo_sum', 0))}    "
+               f"{BOLD}Sent:{RESET} {amount('btc', chain.get('spent_txo_sum', 0))}")
+    out.append(f"{BOLD}Transactions:{RESET} {chain.get('tx_count', 0) + pool.get('tx_count', 0):,}")
+    return "\n".join(out)
+
+
+def pending_lines(coin, count, change, held):
+    if not count:
+        return [f"{DIM}Nothing pending{RESET}"]
+    return [f"{YELLOW}{BOLD}⧗ Pending:{RESET} {amount(coin, change, signed=True).strip()} in "
+            f"{plural(count, 'unconfirmed transaction')}, {amount(coin, held + change)} once confirmed"]
+
+
+def cypher_items(refs, prefix=""):
+    """BlockCypher lists an address's inputs and outputs, not transactions: add them up per transaction."""
+    out = {}
+    for r in refs:
+        txid = prefix + r["tx_hash"]
+        stamp = r.get("confirmed") or r.get("received")
+        item = out.setdefault(txid, {"txid": txid, "mined": (r.get("block_height") or -1) >= 0,
+                                     "height": r.get("block_height"), "confirmations": r.get("confirmations"),
+                                     "when": fmt_iso(stamp)[:16] if stamp else "", "net": 0,
+                                     "double_spend": False})
+        value = int(r.get("value") or 0)
+        item["net"] += value if r.get("tx_input_n", -1) == -1 else -value      # an output to it, or an input from it
+        item["double_spend"] |= bool(r.get("double_spend"))
+    return list(out.values())
+
+
+def cypher_page(chain, address, cursor=None, prefix=""):
+    """(the address record, items, next cursor), or an error. Pages go back by block height; a block
+    cut in two by the page's end is dropped here and asked for whole next time."""
+    url = f"{CYPHER_API}/{chain}/main/addrs/{address}?limit={ADDRESS_LIMIT}" + (f"&before={cursor}" if cursor else "")
+    d, error = fetch_json(url)
+    if error:
+        return None, error
+    items = cypher_items(d.get("unconfirmed_txrefs") or [], prefix) + cypher_items(d.get("txrefs") or [], prefix)
+    nxt = None
+    heights = [i["height"] for i in items if i["mined"]]
+    if d.get("hasMore") and heights:
+        low = min(heights)
+        if any(h > low for h in heights):
+            items = [i for i in items if not i["mined"] or i["height"] > low]
+            nxt = low + 1
+        else:
+            nxt = low
+    return (d, items, nxt), None
+
+
+def render_doge_address(d, address):
+    held, coming = d.get("balance", 0), d.get("unconfirmed_balance", 0)
+    out = [f"{BOLD}{CYAN}Address {address}{RESET}",
+           f"{DIM}Dogecoin mainnet · https://live.blockcypher.com/doge/address/{address}/{RESET}",
+           "=" * min(78, len(address) + 8), "",
+           f"{BOLD}Balance:{RESET}  {amount('doge', held)}"]
+    out += pending_lines("doge", d.get("unconfirmed_n_tx", 0), coming, held)
+    out.append(f"{BOLD}Received:{RESET} {amount('doge', d.get('total_received', 0))}    "
+               f"{BOLD}Sent:{RESET} {amount('doge', d.get('total_sent', 0))}")
+    out.append(f"{BOLD}Transactions:{RESET} {d.get('final_n_tx', d.get('n_tx', 0)):,}")
+    return "\n".join(out)
+
+
+def render_eth_address(address, testnet, held, waiting, nonce, cypher):
+    out = [f"{BOLD}{CYAN}Address {address}{RESET}",
+           f"{DIM}Ethereum {'Sepolia testnet' if testnet else 'mainnet'} · {eth_base(testnet)}/address/{address}{RESET}",
+           "=" * min(78, len(address) + 8), "",
+           f"{BOLD}Balance:{RESET}  {amount('eth', held) if held is not None else 'unknown'}"]
+    listed = (cypher or {}).get("unconfirmed_n_tx", 0)
+    if waiting:
+        # The node only knows what this address sent: each one waiting takes the next nonce.
+        out.append(f"{YELLOW}{BOLD}⧗ Pending:{RESET} {plural(waiting, 'sent transaction')} not in a block yet "
+                   f"(nonces {nonce:,}–{nonce + waiting - 1:,})")
+    if listed:
+        out.append(f"{YELLOW}{BOLD}⧗ Pending:{RESET} {plural(listed, 'transaction')} in BlockCypher's mempool, "
+                   f"{amount('eth', cypher.get('unconfirmed_balance', 0), signed=True).strip()}")
+    if not waiting and not listed:
+        out.append(f"{DIM}Nothing pending{RESET}")
+    if nonce is not None:
+        out.append(f"{BOLD}Sent:{RESET}     {plural(nonce, 'transaction')} so far (its nonce)")
+    if cypher:
+        out.append(f"{BOLD}Transactions:{RESET} {cypher.get('final_n_tx', cypher.get('n_tx', 0)):,}")
+    return "\n".join(out)
+
+
+def eth_number(method, address, testnet, tag):
+    value, error = eth_rpc(method, [address, tag], testnet)
+    return (int(value, 16) if value else None), error
+
+
+def check_address(coin, address, testnet):
+    """An address's balance, what's pending and its latest transactions: (Listing, None) or (None, error)."""
+    if coin == "btc":
+        page, error = btc_page(address, testnet)
+        if error:
+            return None, error
+        info, items, cursor = page
+        return Listing(coin, address, testnet, render_btc_address(info, address, testnet), items, cursor), None
+    if coin == "doge":
+        page, error = cypher_page("doge", address)
+        if error:
+            return None, error
+        d, items, cursor = page
+        return Listing(coin, address, testnet, render_doge_address(d, address), items, cursor), None
+
+    held, node_error = eth_number("eth_getBalance", address, testnet, "latest")
+    nonce, _ = eth_number("eth_getTransactionCount", address, testnet, "latest")
+    queued, _ = eth_number("eth_getTransactionCount", address, testnet, "pending")
+    waiting = max(0, queued - nonce) if queued is not None and nonce is not None else 0
+    cypher, items, cursor, note = None, [], None, ""
+    if testnet:
+        note = "No list of transactions on Sepolia: BlockCypher, where it comes from, has no Sepolia."
+    else:
+        page, error = cypher_page("eth", address[2:], prefix="0x")
+        if error and node_error:
+            return None, f"the node: {node_error}; BlockCypher: {error}"
+        if error:
+            note = f"No list of transactions: BlockCypher, where it comes from, said {error}."
+        else:
+            cypher, items, cursor = page
+            note = ("Transactions from BlockCypher: the ether each moved, without fees, tokens or "
+                    "contract calls that moved none. Enter shows one in full.")
+            if held is None:
+                held = cypher.get("final_balance")
+    return Listing(coin, address, testnet, render_eth_address(address, testnet, held, waiting, nonce, cypher),
+                   items, cursor, note), None
+
+
+def more_of(listing):
+    """Adds the next page of an address's transactions. Returns an error, or None."""
+    if listing.coin == "btc":
+        page, error = btc_page(listing.address, listing.testnet, listing.cursor)
+    else:
+        page, error = cypher_page(listing.coin, listing.address.removeprefix("0x"), listing.cursor,
+                                  "0x" if listing.coin == "eth" else "")
+    if error:
+        return error
+    _, items, listing.cursor = page
+    listing.add(items)
+    return None
+
+
+def shorten(text, room):
+    """Text cut in the middle to fit `room` characters."""
+    if len(text) <= room:
+        return text
+    if room < 3:
+        return text[:max(0, room)]
+    head = room // 2
+    tail = room - 1 - head
+    return text[:head] + "…" + text[len(text) - tail:]
+
+
+def render_rows(listing, width=None):
+    """One line for each transaction: status, time, what it did to the balance, and the hash (cut
+    in the middle to fit `width`)."""
+    amounts = [amount(listing.coin, i["net"], signed=True) for i in listing.items]
+    room = max([10] + [len(a) for a in amounts])
+    dated = not width or 14 + 1 + 17 + room + 2 + 20 <= width      # the time goes first in a narrow window
+    lines = []
+    for item, value in zip(listing.items, amounts):
+        if item["double_spend"] and not item["mined"]:      # once in a block it's the one that counts
+            status = f"{RED}{'! double spend':<14}{RESET}"
+        elif not item["mined"]:
+            status = f"{YELLOW}{BOLD}{'⧗ pending':<14}{RESET}"
+        elif item["confirmations"] is None:
+            status = f"{GREEN}{'✔ in a block':<14}{RESET}"
+        else:
+            status = f"{GREEN}✔{RESET} {item['confirmations']:<12,}"
+        colour = GREEN if item["net"] > 0 else ""
+        prefix = 14 + 1 + (17 if dated else 0) + room + 2
+        txid = shorten(item["txid"], width - prefix) if width else item["txid"]
+        when = f"{item['when']:<16} " if dated else ""
+        lines.append(f"{status} {when}{colour}{value:>{room}}{RESET if colour else ''}  {DIM}{txid}{RESET}")
+    return lines
+
+
+def render_listing(listing, width=None):
+    """The whole address as text, for --once and the screen."""
+    out = [listing.summary]
+    if listing.note:
+        out += ["", f"{DIM}{listing.note}{RESET}"]
+    out += ["", f"{BOLD}Latest transactions{RESET} ({len(listing.items)}{'+' if listing.cursor else ''}), "
+                f"pending first"]
+    if not listing.items:
+        out.append(f"  {DIM}none{RESET}")
+    return "\n".join(out), render_rows(listing, width)
+
+
 # -- full screen --
 
 def cwidth(text):
@@ -588,12 +984,28 @@ def describe_change(old, new):
     return f"{count} ({gained:+,})" if gained else f"still {count}"
 
 
+def describe_listing(old, new):
+    """What changed at an address since the last look, and whether it's news."""
+    before = {i["txid"]: i for i in old.items}
+    fresh = [i for i in new.items if i["txid"] not in before]
+    landed = [i for i in new.items if i["mined"] and i["txid"] in before and not before[i["txid"]]["mined"]]
+    parts = ([plural(len(fresh), "new transaction")] if fresh else []) + ([f"{len(landed)} now in a block"] if landed else [])
+    if parts:
+        return ", ".join(parts), True
+    return ("still " + plural(len(new.pending), "pending") if new.pending else "nothing new"), False
+
+
 class Tab:
+    """A coin's tab: a transaction, an address, or an address and one of its transactions."""
+
     def __init__(self, coin):
         self.coin = coin
         self.txid = None
         self.check = None
         self.top = 0
+        self.listing = None
+        self.sel = 0                    # the transaction chosen in the address's list
+        self.view = "tx"                # or "address"
 
 
 class App:
@@ -636,7 +1048,16 @@ class App:
             pass
 
     def rows(self):
-        return wrap(self.tab.check.text, self.stdscr.getmaxyx()[1] - 2) if self.tab.check else []
+        tab, width = self.tab, self.stdscr.getmaxyx()[1] - 2
+        if tab.view == "address":
+            head, lines = render_listing(tab.listing, width)
+            rows = wrap(head, width)
+            self.first_item = len(rows)
+            rows += [styled(line) for line in lines]
+            if tab.listing.cursor:
+                rows.append(styled(f"  {DIM}↓ past the last one loads more{RESET}"))
+            return rows
+        return wrap(tab.check.text, width) if tab.check else []
 
     def page(self):
         return max(1, self.stdscr.getmaxyx()[0] - CHROME_ROWS)
@@ -650,7 +1071,12 @@ class App:
             return
         x = 1
         for i, tab in enumerate(self.tabs):
-            label = f" {COINS[tab.coin]}{' ' + short_count(tab.check) if tab.check else ''} "
+            if tab.view == "address":
+                waiting = len(tab.listing.pending)
+                mark = " @" + (f" ⧗{waiting}" if waiting else "")
+            else:
+                mark = " " + short_count(tab.check) if tab.check else ""
+            label = f" {COINS[tab.coin]}{mark} "
             self.put(0, x, label, curses.A_REVERSE | curses.A_BOLD if i == self.current else 0)
             x += cwidth(label) + 1
         if self.testnet:
@@ -659,32 +1085,52 @@ class App:
 
         tab = self.tab
         rows, page = self.rows(), self.page()
+        chosen = None
+        if tab.view == "address" and tab.listing.items:
+            tab.sel = max(0, min(tab.sel, len(tab.listing.items) - 1))
+            chosen = self.first_item + tab.sel
+            if tab.sel == 0 and chosen < page:
+                tab.top = 0                     # the balance in view with the newest, if both fit
+            elif chosen < tab.top:
+                tab.top = chosen
+            elif chosen >= tab.top + page:
+                tab.top = chosen - page + 1
         tab.top = max(0, min(tab.top, len(rows) - page))
         for y, row in enumerate(rows[tab.top:tab.top + page]):
             x = 1
+            mark = curses.A_REVERSE if tab.top + y == chosen else 0
             for c, codes in row:
-                attr = 0
+                attr = mark
                 for code in codes:
                     attr |= self.styles.get(code, 0)
                 self.put(2 + y, x, c, attr)
                 x += cwidth(c)
-        if not tab.check:
-            self.put(3, 2, f"No {COINS[tab.coin]} transaction open.")
-            self.put(5, 2, "Paste a transaction hash and press Enter.", self.styles["dim"])
+        if not tab.check and tab.view == "tx":
+            self.put(3, 2, f"No {COINS[tab.coin]} transaction or address open.")
+            self.put(5, 2, "Paste a transaction hash or an address and press Enter.", self.styles["dim"])
             self.put(6, 2, "It opens in the tab of the coin it belongs to.", self.styles["dim"])
 
         more = ""
         if len(rows) > page:
             more = f"{tab.top + 1}-{min(len(rows), tab.top + page)}/{len(rows)}"
-        checked = f"checked {tab.check.at:%H:%M:%S}" if tab.check else ""
+        shown = tab.listing if tab.view == "address" else tab.check
+        checked = f"checked {shown.at:%H:%M:%S}" if shown else ""
         right = "  ".join(t for t in (checked, more) if t)
         message = self.message if len(self.message) <= w - 2 else self.message[:w - 3] + "…"
         self.put(h - 2, 1, message, self.styles[self.style])
         if len(message) + len(right) + 4 <= w:
             self.put(h - 2, w - len(right) - 1, right, self.styles["dim"])
-        keys = "paste or n new hash  r refresh  ←→ coin  ↑↓ scroll  q quit"
-        if w < 62:
-            keys = "n new  r refresh  ←→ coin  ↑↓ scroll  q quit"
+        if tab.view == "address":
+            keys = "↑↓ choose  ⏎ open  r refresh  ←→ coin  paste or n new  q quit"
+            short = "↑↓ ⏎ open  r refresh  ←→ coin  n new  q quit"
+        elif tab.listing:
+            keys = "⌫ back to the address  r refresh  ←→ coin  ↑↓ scroll  n new  q quit"
+            short = "⌫ back  r refresh  ←→ coin  ↑↓ scroll  q quit"
+        else:
+            keys = "paste or n new hash or address  r refresh  ←→ coin  ↑↓ scroll  q quit"
+            short = "n new  r refresh  ←→ coin  ↑↓ scroll  q quit"
+        if len(keys) + 2 > w:
+            keys = short
         self.put(h - 1, 1, keys, self.styles["dim"])
         self.stdscr.refresh()
 
@@ -695,10 +1141,17 @@ class App:
         self.draw()
 
     def open(self, text, only=None):
-        """Look a hash up and show it in its coin's tab; `only` limits it to one chain."""
+        """Look a hash or an address up and show it in its coin's tab; `only` limits it to one chain."""
         digits, has_prefix = parse_hash(text)
-        if digits is None or (has_prefix and only not in (None, "eth")):
-            self.say("Not a transaction hash: expected 64 hex characters, after 0x for Ethereum", "bad")
+        if digits is None:
+            address = parse_address(text)
+            if address:
+                self.open_address(address, only)
+                return
+            self.say("Not a transaction hash or an address: a hash is 64 hex characters, after 0x on Ethereum", "bad")
+            return
+        if has_prefix and only not in (None, "eth"):
+            self.say(f"{COINS[only]} hashes don't start with 0x", "bad")
             return
         if only:
             self.busy(f"Looking on {COINS[only]}…")
@@ -713,11 +1166,75 @@ class App:
             self.say(error, "bad")
             return
         self.current = next(i for i, t in enumerate(self.tabs) if t.coin == coin)
-        self.tab.txid, self.tab.check, self.tab.top = chain_id(coin, digits), result, 0
+        self.tab.txid, self.tab.check, self.tab.top, self.tab.view = chain_id(coin, digits), result, 0, "tx"
         self.say(f"Found on {COINS[coin]}", "good")
+
+    def open_address(self, parsed, only=None):
+        coin, testnet, address = parsed
+        problem = address_problem(parsed, only, self.testnet)
+        if problem:
+            self.say(problem, "bad")
+            return
+        self.busy(f"Looking up the address on {COINS[coin]}…")
+        listing, error = check_address(coin, address, self.testnet)
+        curses.flushinp()
+        if error:
+            self.say(f"{COINS[coin]}: {error}", "bad")
+            return
+        self.current = next(i for i, t in enumerate(self.tabs) if t.coin == coin)
+        tab = self.tab
+        tab.listing, tab.view, tab.sel, tab.top, tab.check, tab.txid = listing, "address", 0, 0, None, None
+        waiting = len(listing.pending)
+        self.say(f"{plural(len(listing.items), 'transaction')} listed" + (f", {waiting} pending" if waiting else ""),
+                 "good")
+
+    def open_chosen(self):
+        tab = self.tab
+        if not tab.listing.items:
+            self.say("No transactions to open")
+            return
+        txid = tab.listing.items[tab.sel]["txid"]
+        self.busy("Looking the transaction up…")
+        result, error = check(tab.coin, txid, self.testnet)
+        curses.flushinp()
+        if error:
+            self.say(f"{COINS[tab.coin]}: {error}", "bad")
+            return
+        tab.txid, tab.check, tab.view, tab.top = txid, result, "tx", 0
+        self.say("Backspace goes back to the address")
+
+    def more(self):
+        tab = self.tab
+        self.busy("Loading more…")
+        n = len(tab.listing.items)
+        error = more_of(tab.listing)
+        curses.flushinp()
+        if error:
+            self.say(f"Couldn't load more: {error}", "bad")
+        else:
+            tab.sel = min(n, len(tab.listing.items) - 1)
+            self.say(f"{len(tab.listing.items) - n} more" if len(tab.listing.items) > n else "That's all of them")
+
+    def refresh_address(self):
+        tab = self.tab
+        old = tab.listing
+        self.busy("Refreshing…")
+        listing, error = check_address(old.coin, old.address, self.testnet)
+        curses.flushinp()
+        if error:
+            self.say(f"Refresh failed, showing the last answer: {error}", "bad")
+            return
+        chosen = old.items[tab.sel]["txid"] if old.items else None
+        change, news = describe_listing(old, listing)
+        tab.listing = listing
+        tab.sel = next((k for k, i in enumerate(listing.items) if i["txid"] == chosen), 0)
+        self.say(change[0].upper() + change[1:], "good" if news else "dim")
 
     def refresh(self):
         tab = self.tab
+        if tab.view == "address":
+            self.refresh_address()
+            return
         if not tab.check:
             self.say("Nothing to refresh in this tab yet")
             return
@@ -770,21 +1287,57 @@ class App:
             curses.curs_set(0)
 
     def ask_hash(self, initial=""):
-        text = self.prompt("Transaction hash: ", initial)
+        text = self.prompt("Hash or address: ", initial)
         if text and text.strip():
             self.open(text)
 
+    def pasted_after_n(self):
+        """Whether the n just pressed began a pasted testnet address (n…), not the n key: a paste
+        arrives all at once, so another character is already waiting."""
+        self.stdscr.nodelay(True)
+        try:
+            nxt = self.stdscr.getch()
+        finally:
+            self.stdscr.nodelay(False)
+        if nxt == -1:
+            return None
+        if 0 <= nxt < 128 and chr(nxt) in B58:
+            return "n" + chr(nxt)
+        curses.ungetch(nxt)
+        return None
+
     def handle(self, ch):
-        """Returns False to quit. No command may use 0-9 or a-f: those start a pasted hash."""
+        """Returns False to quit. No command may use 0-9, a-f, m or t: those start a pasted hash or
+        address (t and m begin testnet ones, and so does n, which pasted_after_n tells apart)."""
         if ch == curses.KEY_RESIZE:
             return True
         self.say("")
+        tab = self.tab
         if ch in (ord("q"), ord("Q")):
             return False
-        if 0 <= ch < 128 and chr(ch) in "0123456789abcdefABCDEF":
+        if 0 <= ch < 128 and chr(ch) in "0123456789abcdefABCDEFtm":
             self.ask_hash(chr(ch))
-        elif ch in (ord("n"), ord("N"), ord("/"), curses.KEY_ENTER, 10, 13):
+        elif ch == ord("n"):
+            self.ask_hash(self.pasted_after_n() or "")
+        elif tab.view == "address" and ch in (curses.KEY_ENTER, 10, 13):
+            self.open_chosen()
+        elif ch in (ord("N"), ord("/"), curses.KEY_ENTER, 10, 13):
             self.ask_hash()
+        elif tab.listing and tab.view == "tx" and ch in (curses.KEY_BACKSPACE, 127, 8, 27):
+            tab.view = "address"
+        elif tab.view == "address" and ch in (curses.KEY_DOWN, ord("j"), curses.KEY_NPAGE, ord(" ")):
+            step = 1 if ch in (curses.KEY_DOWN, ord("j")) else self.page()
+            last = len(tab.listing.items) - 1
+            if tab.sel >= last and tab.listing.cursor:
+                self.more()
+            else:
+                tab.sel = min(max(0, last), tab.sel + step)
+        elif tab.view == "address" and ch in (curses.KEY_UP, ord("k"), curses.KEY_PPAGE):
+            tab.sel = max(0, tab.sel - (1 if ch in (curses.KEY_UP, ord("k")) else self.page()))
+        elif tab.view == "address" and ch in (curses.KEY_HOME, ord("g")):
+            tab.sel = 0
+        elif tab.view == "address" and ch in (curses.KEY_END, ord("G")):
+            tab.sel = len(tab.listing.items) - 1
         elif ch in (ord("r"), ord("R")):
             self.refresh()
         elif ch in (curses.KEY_RIGHT, ord("\t"), ord("l")):
@@ -806,6 +1359,18 @@ class App:
         return True
 
 
+def address_problem(parsed, only, testnet):
+    """Why an address can't be looked up here, or None: a mistake in it, the wrong network or coin."""
+    coin, its_testnet, why = parsed
+    if coin is None:
+        return why[0].upper() + why[1:]
+    if only and coin != only:
+        return f"That's a {COINS[coin]} address, not {COINS[only]}"
+    if its_testnet is not None and its_testnet != testnet:
+        return "That's a testnet address: run with --testnet" if its_testnet else "That's a mainnet address: run without --testnet"
+    return None
+
+
 def run(stdscr, text, coin, testnet):
     app = App(stdscr, testnet)
     if coin:
@@ -821,7 +1386,7 @@ def run(stdscr, text, coin, testnet):
 def print_once(text, coin, testnet):
     if not text:
         try:
-            text = input("Enter transaction hash: ")
+            text = input("Transaction hash or address: ")
         except (EOFError, KeyboardInterrupt):
             return 0
     tty = sys.stdout.isatty(), sys.stderr.isatty()
@@ -831,8 +1396,21 @@ def print_once(text, coin, testnet):
         return 1
 
     digits, has_prefix = parse_hash(text)
+    address = None if digits else parse_address(text)
+    if address:
+        problem = address_problem(address, coin, testnet)
+        if problem:
+            return fail(problem if problem.endswith(("?", ".")) else f"{problem}.")
+        listing, error = check_address(address[0], address[2], testnet)
+        if error:
+            return fail(f"Error: {COINS[address[0]]}: {error}")
+        head, lines = render_listing(listing)
+        text = "\n".join([head, *lines] + ([f"{DIM}… more in the full screen: ↓ past the last one{RESET}"]
+                                           if listing.cursor else []))
+        print(text if tty[0] else ANSI_RE.sub("", text))
+        return 0
     if digits is None:
-        return fail("Invalid transaction hash: expected 64 hex characters, after 0x for Ethereum.")
+        return fail("Not a transaction hash or an address: a hash is 64 hex characters, after 0x for Ethereum.")
     if has_prefix and coin not in (None, "eth"):
         return fail(f"Invalid transaction hash: {COINS[coin]} hashes don't start with 0x.")
     if coin:
@@ -848,13 +1426,16 @@ def print_once(text, coin, testnet):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Check a Bitcoin, Dogecoin or Ethereum transaction by its hash.",
-        epilog="Without --coin the hash is looked up on each chain in turn; one starting with 0x only on Ethereum.")
-    parser.add_argument("txid", nargs="?", help="transaction hash: 64 hex characters, after 0x for Ethereum")
+        description="Check a Bitcoin, Dogecoin or Ethereum transaction by its hash, or an address: its "
+                    "balance, what's pending and its latest transactions.",
+        epilog="Without --coin a hash is looked up on each chain in turn; one starting with 0x only on Ethereum. "
+               "An address says which coin it is.")
+    parser.add_argument("txid", nargs="?", metavar="hash-or-address",
+                        help="a transaction hash (64 hex characters, after 0x for Ethereum) or an address")
     parser.add_argument("-c", "--coin", choices=COINS, help="look on this chain only")
     parser.add_argument("--testnet", action="store_true",
                         help="query testnet instead of mainnet (Sepolia for Ethereum; not for Dogecoin)")
-    parser.add_argument("--once", action="store_true", help="print the transaction and exit")
+    parser.add_argument("--once", action="store_true", help="print the transaction or address and exit")
     args = parser.parse_args()
     if args.coin == "doge" and args.testnet:
         parser.error("--testnet is not available for Dogecoin")

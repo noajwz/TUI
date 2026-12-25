@@ -24,7 +24,7 @@ script runs on its own with `python3`.
 | `spotify_tui.py` | Remote for the Spotify app — play/pause, previous, next, seeking, volume, shuffle, the songs played while open, the album cover in colour above animated visuals in four styles (decoration, not the real audio), the global top 100 (daily, weekly and all time, with rank movement) as a bar chart you can play songs from, a sleep timer that fades out, and stats of your top artists and songs per week, month and year |
 | `election_tui.py` | Every US presidential election since 1788, with the electoral map, results and state-by-state table of each |
 | `git_glance_tui.py` | Recent commits of GitHub repos at a glance — one feed across every repo, 14-day activity per repo, each branch's lead or lag on the default branch, and each commit's message and changed files |
-| `tx_check.py` | Bitcoin, Dogecoin and Ethereum transactions by hash — recognises the coin, a tab for each, and refreshes to follow the confirmations |
+| `tx_check.py` | Bitcoin, Dogecoin and Ethereum transactions by hash, or an address — its balance, what's pending and its latest transactions, pending first; recognises the coin, a tab for each, and refreshes to follow the confirmations |
 | `bt_battery_tui.py` | Battery levels of this Mac and its Bluetooth devices, including the mice and keyboards System Information leaves out |
 | `disk_usage_tui.py` | What is filling the disk, in the manner of WinDirStat — folders by size, a shaded treemap, file types and the largest files, with reveal in Finder and move to Trash |
 | `usb_speed_tui.py` | Read and write speed of USB drives, sequential and 4K random, with a live graph |
